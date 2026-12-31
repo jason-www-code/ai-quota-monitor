@@ -5,7 +5,7 @@ use quota_core::tool::{ReadError, Tool};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::{fmt, fs, io};
+use std::{fmt, fs, io, io::Write};
 
 /// 路徑都相對於 Claude Code 所在位置的家目錄。
 const SETTINGS: &str = ".claude/settings.json";
@@ -38,6 +38,8 @@ pub enum ConnectError {
     NotInstalled,
     InvalidSettings,
     InboxNotWritable,
+    /// 家目錄的名稱有特殊符號，寫進指令會被當成指令的一部分。
+    UnsafeHome,
     Failed(String),
 }
 
@@ -52,6 +54,9 @@ impl fmt::Display for ConnectError {
             }
             ConnectError::InboxNotWritable => {
                 "WSL 無法寫入 Windows 的資料夾，請確認 WSL 裡可以使用 /mnt/c。設定沒有任何改變。"
+            }
+            ConnectError::UnsafeHome => {
+                "你的使用者資料夾名稱有特殊符號，無法安全地寫進 Claude Code 的設定。設定沒有任何改變。"
             }
             ConnectError::Failed(why) => why,
         })
@@ -106,15 +111,23 @@ impl Bridge {
     }
 
     /// 寫進 `statusLine.command` 的指令。
-    fn command(&self) -> String {
-        match self {
-            Bridge::Sh => format!("sh \"$HOME/{DIR}/bridge.sh\""),
+    fn command(&self) -> Result<String, ConnectError> {
+        let home = match self {
+            Bridge::Sh => return Ok(format!("sh \"$HOME/{DIR}/bridge.sh\"")),
             // Claude Code 可能用 Git Bash 或 PowerShell 執行，斜線在兩邊都不會被當成跳脫字元。
-            Bridge::PowerShell { home } => format!(
-                "powershell -NoProfile -ExecutionPolicy Bypass -File \"{}/{DIR}/bridge.ps1\"",
-                home.replace('\\', "/")
-            ),
-        }
+            Bridge::PowerShell { home } => home.replace('\\', "/"),
+        };
+        // 選一種在兩邊都會照原樣處理資料夾名稱的引號。PowerShell 把彎引號也當成引號。
+        let quote = if !home.contains(['$', '`', '"', '“', '”', '„']) {
+            '"'
+        } else if !home.contains(['\'', '‘', '’', '‚', '‛']) {
+            '\''
+        } else {
+            return Err(ConnectError::UnsafeHome);
+        };
+        Ok(format!(
+            "powershell -NoProfile -ExecutionPolicy Bypass -File {quote}{home}/{DIR}/bridge.ps1{quote}"
+        ))
     }
 }
 
@@ -201,7 +214,7 @@ fn install(
 ) -> Result<(), ConnectError> {
     let before = files.read(SETTINGS)?;
     let text = before.as_deref().unwrap_or_default();
-    let patched = match claude_settings::connect(text, &bridge.command()) {
+    let patched = match claude_settings::connect(text, &bridge.command()?) {
         Ok(patched) => patched,
         // 已經連接過：只更新腳本，不能動到先前記下的原本 status line。
         Err(PatchError::AlreadyConnected) => return Ok(write_script(files, &bridge, inbox)?),
@@ -236,7 +249,9 @@ fn uninstall(files: &dyn Files, bridge: Bridge, stamp: &str) -> Result<Disconnec
             ))
         })?;
     let text = before.as_deref().unwrap_or_default();
-    let result = match claude_settings::disconnect(text, &bridge.command(), original.as_ref()) {
+    // 舊版可能在現在不接受的資料夾連接過，仍然要能用腳本的路徑認出來並還原。
+    let command = bridge.command().unwrap_or_else(|_| in_dir(bridge.file()));
+    let result = match claude_settings::disconnect(text, &command, original.as_ref()) {
         Ok(after) => {
             files.write(&backup_path(stamp), text)?;
             replace_settings(files, &after, before.as_deref(), stamp).map_err(|f| f.error)?;
@@ -339,7 +354,12 @@ impl Files for HostFiles {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        fs::write(path, text) // 直接寫入會保留符號連結與權限
+        // 直接寫入原檔，會保留符號連結與權限。新建的檔案只有自己能讀：備份裡可能有 API key。
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.open(path)?.write_all(text.as_bytes())
     }
 
     fn remove(&self, path: &str) -> io::Result<()> {
@@ -490,7 +510,8 @@ impl Files for WslFiles {
 
     fn write(&self, path: &str, text: &str) -> io::Result<()> {
         // 先完整收下內容，再寫進原本的檔案；用 cat 覆寫才會保留符號連結與權限。
-        const SCRIPT: &str = r#"f=$HOME/$1; t=$f.new.$$; mkdir -p "${f%/*}" && cat > "$t" && cat "$t" > "$f"; c=$?; rm -f "$t"; exit $c"#;
+        // `umask` 讓新建的檔案只有自己能讀，備份裡可能有 API key。
+        const SCRIPT: &str = r#"umask 077; f=$HOME/$1; t=$f.new.$$; mkdir -p "${f%/*}" && cat > "$t" && cat "$t" > "$f"; c=$?; rm -f "$t"; exit $c"#;
         Self::check(self.run(SCRIPT, &[path], text)?).map(drop)
     }
 
@@ -640,6 +661,26 @@ mod tests {
         assert!(script.starts_with('\u{feff}'));
     }
 
+    /// 雙引號裡的 `$` 與反引號，Git Bash 和 PowerShell 都會當成指令的一部分。
+    #[test]
+    fn home_folder_name_is_never_run_as_a_command() {
+        let command = |home: &str| Bridge::PowerShell { home: home.into() }.command();
+        assert_eq!(
+            command(r"C:\Users\a$(calc)`b"),
+            Ok("powershell -NoProfile -ExecutionPolicy Bypass -File \
+                 'C:/Users/a$(calc)`b/.claude/ai-quota-monitor/bridge.ps1'"
+                .into())
+        );
+        assert!(command(r"C:\Users\O'Brien").is_ok_and(|c| c.contains("\"C:/Users/O'Brien/")));
+
+        // 兩種引號都不安全就不連接，也不改任何檔案。
+        let m = Memory::default();
+        let home = r"C:\Users\O'$x".into();
+        let result = install(&m, Bridge::PowerShell { home }, "inbox", STAMP);
+        assert_eq!(result, Err(ConnectError::UnsafeHome));
+        assert_eq!(m.names(), Vec::<String>::new());
+    }
+
     #[test]
     fn scripts_use_unix_line_endings() {
         assert!(!Bridge::Sh.script().contains('\r'));
@@ -700,7 +741,7 @@ mod tests {
 
         // 其實已經寫進去了，只是讀回來時失敗：之後仍能完整還原。
         m.fail_write.set(None);
-        let patched = claude_settings::connect(MINE, &Bridge::Sh.command()).unwrap();
+        let patched = claude_settings::connect(MINE, &Bridge::Sh.command().unwrap()).unwrap();
         m.write(SETTINGS, &patched.text).unwrap();
         install(&m, Bridge::Sh, INBOX, STAMP).unwrap();
         assert_eq!(uninstall(&m, Bridge::Sh, STAMP), Ok(Disconnected::Restored));
@@ -833,6 +874,21 @@ mod tests {
             files.write(SETTINGS, "新").unwrap();
             assert_eq!(std::fs::read_to_string(&real).unwrap(), "新");
         }
+        #[cfg(unix)]
+        {
+            // 設定檔可能有 API key。備份不能比原檔更容易被別人讀到，原檔的權限也不能改變。
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &str| {
+                let meta = std::fs::metadata(home.path().join(path)).unwrap();
+                meta.permissions().mode() & 0o777
+            };
+            files.write(&backup_path(STAMP), "x").unwrap();
+            assert_eq!(mode(&backup_path(STAMP)), 0o600);
+            let open = std::fs::Permissions::from_mode(0o640);
+            std::fs::set_permissions(home.path().join(SETTINGS), open).unwrap();
+            files.write(SETTINGS, "新").unwrap();
+            assert_eq!(mode(SETTINGS), 0o640);
+        }
         files.write(&format!("{DIR}/a"), "x").unwrap();
         files.remove(&format!("{DIR}/a")).unwrap();
         files.remove(&format!("{DIR}/a")).unwrap(); // 已經不在也不算錯
@@ -867,6 +923,8 @@ mod tests {
         let text = "{\"a\": \"$HOME `x` \\\\ 'q' 中文 100%\"}\n";
         files.write(SETTINGS, text).unwrap();
         assert_eq!(files.read(SETTINGS).unwrap().as_deref(), Some(text));
+        let mode = files.run(r#"stat -c %a "$HOME/$1""#, &[SETTINGS], "");
+        assert_eq!(WslFiles::check(mode.unwrap()).unwrap().trim(), "600");
 
         let dir = tempfile::tempdir().unwrap();
         let inbox = dir.path().join("王 小明").join("claude.json");

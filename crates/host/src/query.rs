@@ -134,14 +134,31 @@ fn tool_command(place: &Place, name: &str, args: &[&str]) -> Result<Command, Rea
 /// 登入 shell 只用來取得環境變數，不直接執行工具：啟動檔可能會讀 stdin、印出文字，或關掉
 /// 其他檔案編號。它也可能是 fish 等語法不同的 shell，所以只讓它做最簡單的事。
 /// `sed` 讀到結尾記號就停，啟動檔留下的背景程式占著輸出也沒關係。
+///
+/// 變數的內容和啟動檔印出的文字都可能來自別的地方，所以只當成資料，不能用 `eval` 讀回來：
+/// 只收下以 `$2` 開頭的行，再用 `export` 照原樣設定。`$2` 每次不同，事先猜不到，無法冒充。
+/// 內容有換行的變數分不出界線，直接略過；工具不需要它們。
+///
 /// `BROWSER` 讓 AGY 在需要登入時不會自己打開瀏覽器。
 fn shell(place: &Place, line: &str) -> Command {
     const SCRIPT: &str = r#"
-        export TERM=dumb
-        vars=$("${SHELL:-/bin/sh}" -lic 'exec sh -c "echo; echo @aiqm-begin@; export -p; echo @aiqm-end@"' \
-            </dev/null 2>/dev/null | LC_ALL=C sed '/^@aiqm-end@$/q')
-        vars=${vars##*@aiqm-begin@}
-        eval "${vars%@aiqm-end@*}"
+        export TERM=dumb AIQM_TAG="$2" AIQM_LIST='BEGIN {
+            tag = ENVIRON["AIQM_TAG"]
+            print ""
+            for (name in ENVIRON)
+                if (name ~ /^[A-Za-z_][A-Za-z0-9_]*$/ && name !~ /^AIQM_/ && ENVIRON[name] !~ /\n/)
+                    print tag name "=" ENVIRON[name]
+            print tag
+        }'
+        aiqm_vars=$("${SHELL:-/bin/sh}" -lic 'exec awk "$AIQM_LIST"' </dev/null 2>/dev/null |
+            LC_ALL=C sed -n -e "/^$2\$/q" -e "s/^$2//p")
+        unset AIQM_TAG AIQM_LIST
+        set -f
+        IFS='
+'
+        for aiqm_var in $aiqm_vars; do command export "$aiqm_var" 2>/dev/null; done
+        unset IFS
+        set +f
         export BROWSER=true NO_COLOR=1 PATH="$PATH:$HOME/.local/bin:$HOME/.claude/local"
         eval "$1""#;
     let mut command = match place {
@@ -152,8 +169,14 @@ fn shell(place: &Place, line: &str) -> Command {
             command
         }
     };
-    command.args(["-c", SCRIPT, "sh", line]);
+    command.args(["-c", SCRIPT, "sh", line, &unguessable_tag()]);
     command
+}
+
+/// 標準函式庫的雜湊每次都用新的隨機種子，不必為此多加套件。
+fn unguessable_tag() -> String {
+    use std::hash::{BuildHasher, Hasher, RandomState};
+    format!("aiqm{:016x}:", RandomState::new().build_hasher().finish())
 }
 
 /// 可能放著命令列工具的資料夾：`PATH`，以及 npm 與官方安裝程式的預設位置。
@@ -583,6 +606,35 @@ mod tests {
                 read_codex(through_shell(body), Duration::from_secs(5)),
                 Err(ReadError::Failed("got it".into()))
             );
+        }
+
+        /// 環境變數的內容可能來自別的地方，只能當成資料：不能被執行，也不能冒充別的變數。
+        #[test]
+        fn environment_is_data_and_never_run() {
+            let home = tempfile::tempdir().unwrap();
+            let profile = r##"
+NOTE='x
+@aiqm-begin@
+touch "$HOME/ran"
+: '
+FAKE='x
+PATH=/evil'
+KEEP='a  "b" `touch $HOME/ran` $(touch $HOME/ran) \n * '"'c'"
+export NOTE FAKE KEEP
+echo PATH=/evil
+"##;
+            fs::write(home.path().join(".profile"), profile).unwrap();
+            let mut c = shell(&Place::Host, r#"printf '%s\n' "$KEEP" "$PATH" "$TERM""#);
+            c.env("HOME", home.path()).env("SHELL", "/bin/sh");
+            let end = run(c, SOON).unwrap();
+            assert!(!home.path().join("ran").exists(), "執行了變數的內容");
+            let lines: Vec<_> = end.stdout.lines().collect();
+            assert_eq!(
+                lines[0],
+                r#"a  "b" `touch $HOME/ran` $(touch $HOME/ran) \n * 'c'"#
+            );
+            assert!(!lines[1].contains("/evil"), "{}", lines[1]);
+            assert_eq!(lines[2], "dumb");
         }
 
         /// 用真的 Codex CLI 確認連線規則。`CODEX_BIN` 是執行檔，`CODEX_HOME` 要是空的資料夾。

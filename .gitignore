@@ -4,3 +4,22 @@ dist/
 .claude/settings.local.json
 src-tauri/gen/
 .superpowers/
+
+# 機密與本機設定，不能提交
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa*
+id_ed25519*
+.npmrc
+.netrc
+*credentials*.json
+auth.json
+*.local.json
+*.log
