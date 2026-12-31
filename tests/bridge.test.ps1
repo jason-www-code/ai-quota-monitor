@@ -10,6 +10,9 @@ $sample = '{"session_id":"s1","rate_limits":{"five_hour":{"used_percentage":38,"
 $copyBytes = '$i=[Console]::OpenStandardInput(); $o=[Console]::OpenStandardOutput(); $i.CopyTo($o)'
 $script:failed = 0
 
+# 主控台是 UTF-8 時，.NET 會在送給子程序的 stdin 前面加上 BOM。
+if ([Console]::InputEncoding.GetPreamble().Length) { [Console]::InputEncoding = $utf8 }
+
 function Setup($name, $inboxDir = (Join-Path $tmp "$name\inbox")) {
     $script:name = $name
     $script:ok = $true
