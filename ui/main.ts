@@ -180,8 +180,8 @@ function refreshSetup(busy = false) {
   button('close_setup').disabled = button('done').disabled = busy;
 }
 
-/** `select` 是要先勾好的工具，`from` 是按返回時回去的畫面。 */
-async function openSetup(select: Tool[], from: View | null = null) {
+/** `select` 是要先勾好的工具，`from` 是按返回時回去的畫面，`message` 是要一起顯示的說明。 */
+async function openSetup(select: Tool[], from: View | null = null, message = '') {
   const setup = await invoke<Setup>('get_setup');
   const mine = ++visit;
   setupFrom = from;
@@ -190,6 +190,7 @@ async function openSetup(select: Tool[], from: View | null = null) {
     choices.get(id)!.box.checked = select.includes(id);
     mark(id, setup.connected.includes(id) ? 'connected' : 'idle');
   }
+  byId('setup_message').textContent = message;
   byId('setup_bar').hidden = from === null;
   byId('place').hidden = !setup.windows;
   distro.replaceChildren();
@@ -219,6 +220,7 @@ byId('connect_form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const place = wsl.checked ? { kind: 'wsl', distro: distro.value } : { kind: 'host' };
   const tools = wanted();
+  byId('setup_message').textContent = '';
   button('connect').textContent = '連接中…';
   refreshSetup(true);
   const results = await Promise.all(
@@ -307,7 +309,10 @@ async function disconnect(tool: Tool, force = false) {
     const result = await invoke<keyof typeof RESTORED>('disconnect', { tool, force });
     let message = `已取消連接 ${title}。`;
     if (tool === 'claude') message += force ? 'Claude Code 的設定沒有更動。' : RESTORED[result];
-    await openSettings(message);
+    const { connected: left } = await invoke<Setup>('get_setup');
+    if (left.length > 0) await openSettings(message);
+    // 全部取消了，直接回到連接畫面。不等它，因為它要等 WSL 回答才算完成。
+    else void openSetup(TOOLS.map((t) => t.id), 'settings', message);
   } catch (error) {
     await openSettings(String(error));
     byId('forget').hidden = tool !== 'claude';
