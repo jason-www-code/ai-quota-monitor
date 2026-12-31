@@ -20,6 +20,25 @@ pub fn take(path: &Path) -> Option<(String, i64)> {
     ))
 }
 
+/// 暫存檔超過這個秒數還在，就是寫到一半被中止的。
+const ABANDONED_SECS: i64 = 60;
+
+/// 清掉收件資料夾裡被遺棄的暫存檔。這個資料夾只有本程式與橋接腳本會使用。
+pub fn sweep(inbox: &Path, now: i64) {
+    let Some(entries) = inbox.parent().and_then(|dir| fs::read_dir(dir).ok()) else {
+        return;
+    };
+    for entry in entries.flatten().filter(|e| e.path() != inbox) {
+        let modified = entry.metadata().and_then(|m| m.modified());
+        let age = modified
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+        if age.is_some_and(|t| now - t.as_secs() as i64 > ABANDONED_SECS) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn reading_path(path: &Path) -> PathBuf {
     path.with_extension("reading")
 }

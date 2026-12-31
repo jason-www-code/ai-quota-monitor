@@ -15,7 +15,11 @@ const GAP: f64 = 8.0;
 pub struct Popover(Mutex<Toggle>);
 
 fn toggle(app: &AppHandle) -> MutexGuard<'_, Toggle> {
-    app.state::<Popover>().inner().0.lock().unwrap_or_else(PoisonError::into_inner)
+    app.state::<Popover>()
+        .inner()
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 fn millis() -> i64 {
@@ -31,7 +35,13 @@ fn is_visible(app: &AppHandle) -> bool {
 }
 
 pub fn on_tray_event(app: &AppHandle, event: TrayIconEvent) {
-    let TrayIconEvent::Click { rect, button: MouseButton::Left, button_state, .. } = event else {
+    let TrayIconEvent::Click {
+        rect,
+        button: MouseButton::Left,
+        button_state,
+        ..
+    } = event
+    else {
         return;
     };
     let visible = is_visible(app);
@@ -73,23 +83,39 @@ pub fn hide(app: &AppHandle) {
 pub fn show(app: &AppHandle, icon: Option<tauri::Rect>) {
     let Some(window) = window(app) else { return };
     let icon = icon.or_else(|| app.tray_by_id(tray::ID)?.rect().ok()?);
-    if let Some(origin) = icon.and_then(|icon| origin(app, icon)) {
-        let _ = window.set_position(origin);
+    if let Some(origin) = origin(app, icon) {
+        let (left, top) = hidden_border(&window).unwrap_or_default();
+        let _ = window.set_position(PhysicalPosition::new(origin.x - left, origin.y - top));
     }
     let _ = window.show();
     let _ = window.set_focus();
 }
 
-fn origin(app: &AppHandle, icon: tauri::Rect) -> Option<PhysicalPosition<i32>> {
-    let position = icon.position.to_physical::<i32>(1.0);
-    let size = icon.size.to_physical::<i32>(1.0);
-    let icon = Rect { x: position.x, y: position.y, w: size.width, h: size.height };
+/// Windows 為了畫陰影，會在視窗四周加上看不見的邊框。定位時要扣掉左邊與上面的寬度。
+fn hidden_border(window: &WebviewWindow) -> Option<(i32, i32)> {
+    let (outer, inner) = (window.outer_position().ok()?, window.inner_position().ok()?);
+    Some((inner.x - outer.x, inner.y - outer.y))
+}
 
-    let monitors = app.available_monitors().ok()?;
-    let monitor = monitors
-        .into_iter()
-        .find(|m| contains(m, icon.x + icon.w / 2, icon.y + icon.h / 2))
-        .or_else(|| app.primary_monitor().ok().flatten())?;
+/// 不知道圖示在哪裡時，放在系統匣所在的角落：Windows 是右下角，Mac 是右上角。
+fn origin(app: &AppHandle, icon: Option<tauri::Rect>) -> Option<PhysicalPosition<i32>> {
+    let icon = icon.map(|icon| {
+        let position = icon.position.to_physical::<i32>(1.0);
+        let size = icon.size.to_physical::<i32>(1.0);
+        Rect {
+            x: position.x,
+            y: position.y,
+            w: size.width,
+            h: size.height,
+        }
+    });
+    let under_icon = icon.and_then(|icon| {
+        let monitors = app.available_monitors().ok()?;
+        monitors
+            .into_iter()
+            .find(|m| contains(m, icon.x + icon.w / 2, icon.y + icon.h / 2))
+    });
+    let monitor = under_icon.or_else(|| app.primary_monitor().ok().flatten())?;
     let scale = monitor.scale_factor();
     let px = |points: f64| (points * scale).round() as i32;
     let area = monitor.work_area();
@@ -99,6 +125,17 @@ fn origin(app: &AppHandle, icon: tauri::Rect) -> Option<PhysicalPosition<i32>> {
         w: area.size.width as i32,
         h: area.size.height as i32,
     };
+    let corner = Rect {
+        x: work.x + work.w,
+        y: if cfg!(target_os = "macos") {
+            work.y - 1
+        } else {
+            work.y + work.h
+        },
+        w: 0,
+        h: 0,
+    };
+    let icon = icon.unwrap_or(corner);
     let (x, y) = popover_origin(icon, (px(WIDTH), px(HEIGHT)), work, px(GAP));
     Some(PhysicalPosition::new(x, y))
 }

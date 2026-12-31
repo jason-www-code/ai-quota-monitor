@@ -8,15 +8,61 @@
 <script type="module" src="./main.ts"></script>
 </head>
 <body>
-<main id="usage" class="view">
+<main id="usage" class="view" hidden>
   <header class="bar">
     <h1>Claude Pro</h1>
+    <button type="button" class="icon" id="open_settings" aria-label="設定">
+      <svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20"><path d="M2.5 6.5h7M14.5 6.5h3M2.5 13.5h3M10.5 13.5h7"/><circle cx="12" cy="6.5" r="2.3"/><circle cx="8" cy="13.5" r="2.3"/></svg>
+    </button>
   </header>
   <div class="limits">
     <section class="limit" id="five_hour"></section>
     <section class="limit" id="seven_day"></section>
   </div>
   <footer id="footer"></footer>
+</main>
+
+<main id="setup" class="view" hidden>
+  <form id="connect_form">
+    <h1>連接 Claude Code</h1>
+    <p>用量數字由 Claude Code 提供。這個工具不需要登入，也不會讀取你的帳號憑證。</p>
+    <fieldset id="place">
+      <legend>Claude Code 裝在哪裡？</legend>
+      <label class="choice"><input type="radio" name="place" value="host">這台電腦（Windows）</label>
+      <label class="choice"><input type="radio" name="place" value="wsl">Windows 裡的 WSL
+        <select id="distro" aria-label="WSL 發行版"></select>
+      </label>
+    </fieldset>
+    <div class="actions">
+      <div class="message" id="setup_message" role="alert"></div>
+      <button type="submit" class="primary" id="connect">連接</button>
+      <p class="hint">會在 Claude Code 的設定加上 status line，你原本的 status line 會保留。</p>
+    </div>
+  </form>
+</main>
+
+<main id="settings" class="view" hidden>
+  <header class="bar back">
+    <button type="button" class="icon" id="close_settings" aria-label="返回">
+      <svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20"><path d="M12.5 4 6.5 10l6 6"/></svg>
+    </button>
+    <h1>設定</h1>
+  </header>
+  <div class="options">
+    <label class="choice"><input type="checkbox" id="autostart">開機時自動啟動</label>
+    <fieldset>
+      <legend>通知我<span class="aside" id="blocked" hidden>系統已關閉通知</span></legend>
+      <label class="choice"><input type="checkbox" id="running_out">會在重置前用完時</label>
+      <label class="choice"><input type="checkbox" id="restored">用完的額度恢復時</label>
+    </fieldset>
+    <fieldset>
+      <legend>監控的工具</legend>
+      <label class="choice"><input type="checkbox" id="claude">Claude</label>
+      <label class="choice later"><input type="checkbox" disabled>Codex<span class="aside">之後支援</span></label>
+      <label class="choice later"><input type="checkbox" disabled>Gemini（AGY）<span class="aside">之後支援</span></label>
+    </fieldset>
+    <div class="message" id="settings_message" role="alert"></div>
+  </div>
 </main>
 
 <template id="limit">

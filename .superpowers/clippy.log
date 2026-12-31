@@ -1,0 +1,120 @@
+error: unused import: `tauri_plugin_autostart::MacosLauncher`
+  --> src-tauri/src/main.rs:12:5
+   |
+12 | use tauri_plugin_autostart::MacosLauncher;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `-D unused-imports` implied by `-D warnings`
+   = help: to override `-D warnings` add `#[allow(unused_imports)]`
+
+error: struct `Setup` is never constructed
+  --> src-tauri/src/commands.rs:23:12
+   |
+23 | pub struct Setup {
+   |            ^^^^^
+   |
+   = note: `-D dead-code` implied by `-D warnings`
+   = help: to override `-D warnings` add `#[expect(dead_code)]` or `#[allow(dead_code)]`
+
+error: function `get_setup` is never used
+  --> src-tauri/src/commands.rs:31:14
+   |
+31 | pub async fn get_setup(app: AppHandle) -> Setup {
+   |              ^^^^^^^^^
+
+error: function `connect` is never used
+  --> src-tauri/src/commands.rs:47:14
+   |
+47 | pub async fn connect(app: AppHandle, place: Place) -> Result<(), String> {
+   |              ^^^^^^^
+
+error: function `disconnect` is never used
+  --> src-tauri/src/commands.rs:60:14
+   |
+60 | pub async fn disconnect(app: AppHandle) -> Result<Disconnected, String> {
+   |              ^^^^^^^^^^
+
+error: struct `Settings` is never constructed
+  --> src-tauri/src/commands.rs:74:12
+   |
+74 | pub struct Settings {
+   |            ^^^^^^^^
+
+error: function `get_settings` is never used
+  --> src-tauri/src/commands.rs:83:8
+   |
+83 | pub fn get_settings(app: AppHandle, store: State<Store>) -> Settings {
+   |        ^^^^^^^^^^^^
+
+error: function `set_pref` is never used
+  --> src-tauri/src/commands.rs:94:8
+   |
+94 | pub fn set_pref(store: State<Store>, name: &str, value: bool) -> Result<(), String> {
+   |        ^^^^^^^^
+
+error: function `set_autostart` is never used
+   --> src-tauri/src/commands.rs:103:8
+    |
+103 | pub fn set_autostart(app: AppHandle, value: bool) -> Result<(), String> {
+    |        ^^^^^^^^^^^^^
+
+error: function `stamp` is never used
+   --> src-tauri/src/commands.rs:114:4
+    |
+114 | fn stamp() -> String {
+    |    ^^^^^
+
+error: function `blocking` is never used
+   --> src-tauri/src/commands.rs:119:10
+    |
+119 | async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    |          ^^^^^^^^
+
+error: function `blocked` is never used
+  --> src-tauri/src/notifications.rs:20:8
+   |
+20 | pub fn blocked(app: &AppHandle) -> bool {
+   |        ^^^^^^^
+
+error: passing a unit value to a function
+  --> src-tauri/src/commands.rs:96:26
+   |
+96 |         "running_out" => Ok(s.prefs.running_out = value),
+   |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: for further information visit https://clippy.rust-lang.org/rust-1.101.0/index.html#unit_arg
+   = note: `-D clippy::unit-arg` implied by `-D warnings`
+   = help: to override `-D warnings` add `#[allow(clippy::unit_arg)]`
+help: move the expression in front of the call and replace it with the unit literal `()`
+   |
+96 ~         "running_out" => {
+97 +             let _: () = s.prefs.running_out = value;
+98 +             Ok(())
+99 ~         },
+   |
+
+error: passing a unit value to a function
+   --> src-tauri/src/commands.rs:97:23
+    |
+ 97 |         "restored" => Ok(s.prefs.restored = value),
+    |                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: for further information visit https://clippy.rust-lang.org/rust-1.101.0/index.html#unit_arg
+help: move the expression in front of the call and replace it with the unit literal `()`
+    |
+ 97 ~         "restored" => {
+ 98 +             let _: () = s.prefs.restored = value;
+ 99 +             Ok(())
+100 ~         },
+    |
+
+error: could not compile `ai-quota-monitor` (bin "ai-quota-monitor") due to 14 previous errors
+warning: unused dependency `tauri-plugin-single-instance`
+  --> src-tauri/Cargo.toml:18:1
+   |
+18 | tauri-plugin-single-instance = "2"
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `tauri-plugin-single-instance`
+exit=101

@@ -1,5 +1,6 @@
 //! 保存讀數、通知紀錄與偏好，讓程式重新開啟後能接續。
 
+use crate::connect::Place;
 use crate::inbox;
 use chrono::TimeZone;
 use quota_core::notify::{due_notices, Notice, NotifyState, Prefs};
@@ -16,6 +17,8 @@ pub struct AppState {
     pub snapshot: Snapshot,
     pub notify: NotifyState,
     pub prefs: Prefs,
+    /// Claude Code 的位置。`None` 表示還沒連接。
+    pub connection: Option<Place>,
 }
 
 /// 程式執行期間的狀態，每次改變都會寫回檔案。
@@ -69,6 +72,7 @@ impl Store {
     pub fn tick<Tz: TimeZone>(&self, now: i64, tz: &Tz) -> Tick {
         let arrived = inbox::take(&self.inbox())
             .and_then(|(text, seen_at)| parse_statusline(&text, seen_at.min(now)).ok());
+        inbox::sweep(&self.inbox(), now);
         self.update(|s| {
             if let Some(new) = arrived {
                 s.snapshot.absorb(new);
@@ -115,6 +119,9 @@ mod tests {
             session_id: "a".into(),
         });
         s.prefs.restored = false;
+        s.connection = Some(Place::Wsl {
+            distro: "Ubuntu".into(),
+        });
         s
     }
 
@@ -186,6 +193,33 @@ mod tests {
         deliver(&store, "{ 寫到一半", NOW);
         assert_eq!(store.tick(NOW, &Utc).view, before);
         assert!(!store.inbox().exists());
+    }
+
+    #[test]
+    fn abandoned_partial_files_are_cleaned_up() {
+        // Claude Code 會中途取消還沒跑完的 status line，留下含有專案路徑的暫存檔。
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path());
+        let part = |name: &str, modified: i64| {
+            let path = store.inbox().with_file_name(name);
+            fs::write(&path, PRO).unwrap();
+            let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(modified as u64);
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        };
+        part("claude.json.tmp.111", NOW - 61);
+        part("claude.reading", NOW - 61);
+        part("claude.json.tmp.222", NOW - 5); // 可能正在寫入，不能刪
+        store.tick(NOW, &Utc);
+        let left: Vec<_> = fs::read_dir(store.inbox().parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(left, ["claude.json.tmp.222"]);
     }
 
     #[test]

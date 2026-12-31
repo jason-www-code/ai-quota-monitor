@@ -37,12 +37,21 @@ pub struct Look {
 
 impl Look {
     pub fn new(app: &AppHandle, view: PanelView) -> Look {
-        Look { view, palette: palette(), size: icon_size(app) }
+        Look {
+            view,
+            palette: palette(),
+            size: icon_size(app),
+        }
     }
 
     pub fn apply(&self, app: &AppHandle) -> tauri::Result<()> {
-        let Some(tray) = app.tray_by_id(ID) else { return Ok(()) };
-        let (five, week) = (Bar::from(&self.view.five_hour), Bar::from(&self.view.seven_day));
+        let Some(tray) = app.tray_by_id(ID) else {
+            return Ok(());
+        };
+        let (five, week) = (
+            Bar::from(&self.view.five_hour),
+            Bar::from(&self.view.seven_day),
+        );
         let pixels = draw(five, week, self.size, self.palette);
         let image = Image::new_owned(pixels, self.size, self.size);
         if cfg!(target_os = "macos") {
@@ -83,6 +92,10 @@ fn icon_size(app: &AppHandle) -> u32 {
     if cfg!(target_os = "macos") {
         return 44;
     }
-    let scale = app.primary_monitor().ok().flatten().map_or(1.0, |m| m.scale_factor());
+    let scale = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map_or(1.0, |m| m.scale_factor());
     (16.0 * scale).round() as u32
 }

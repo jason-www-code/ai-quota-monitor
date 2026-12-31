@@ -1,6 +1,7 @@
 //! 背景執行緒：收取新資料、更新圖示與畫面。
 
-use crate::tray;
+use crate::{notifications, tray};
+use quota_core::notify::message;
 use quota_host::state::Store;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
@@ -16,7 +17,12 @@ pub fn start(app: AppHandle) {
     std::thread::spawn(move || {
         let mut shown = None;
         loop {
-            let tick = app.state::<Store>().tick(now(), &chrono::Local);
+            let store = app.state::<Store>();
+            let tick = store.tick(now(), &chrono::Local);
+            for notice in tick.notices {
+                let text = store.read(|s| message(notice, &s.snapshot, now(), &chrono::Local));
+                notifications::send(&app, &text);
+            }
             let look = tray::Look::new(&app, tick.view);
             if shown.as_ref() != Some(&look) {
                 if let Err(e) = look.apply(&app) {

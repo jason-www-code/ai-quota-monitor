@@ -2,6 +2,8 @@
 
 use crate::status::{status, Status};
 use crate::usage::{same_round, Snapshot, WindowKind};
+use crate::view::{limit_name, Clock};
+use chrono::TimeZone;
 use serde::{Deserialize, Serialize};
 
 /// 用量低於這個百分比時，用得再快也不通知，避免一開始就跳通知。
@@ -84,6 +86,25 @@ pub fn due_notices(s: &Snapshot, st: &mut NotifyState, p: Prefs, now: i64) -> Ve
         }
     }
     due
+}
+
+/// 通知的內文。
+pub fn message<Tz: TimeZone>(notice: Notice, s: &Snapshot, now: i64, tz: &Tz) -> String {
+    let clock = Clock { now, tz };
+    match notice {
+        Notice::Restored { kind } => format!("{}額度已恢復", limit_name(kind)),
+        Notice::RunningOut { kind, runs_out_at } => {
+            let runs_out = clock.nearest_minute(runs_out_at);
+            let reset = s
+                .get(kind)
+                .map(|r| format!("，{} 才重置", clock.when(r.resets_at)));
+            format!(
+                "{}額度約 {runs_out} 會用完{}",
+                limit_name(kind),
+                reset.unwrap_or_default()
+            )
+        }
+    }
 }
 
 #[cfg(test)]
@@ -259,6 +280,32 @@ mod tests {
         assert_eq!(due_notices(&spent, &mut st, off, RESET), []);
         // 之後才打開設定，不補發已經過去的恢復通知。
         assert_eq!(due_notices(&spent, &mut st, ON, RESET + MIN), []);
+    }
+
+    #[test]
+    fn message_wording() {
+        let tz = chrono::FixedOffset::east_opt(8 * 3_600).unwrap();
+        let s = with_week(five(84.0, RESET, NOW), 80.0, NOW + 90 * HOUR + 40 * MIN);
+        let text = |notice| message(notice, &s, NOW, &tz);
+        assert_eq!(
+            text(Notice::RunningOut {
+                kind: FiveHour,
+                runs_out_at: NOW + 2_194
+            }),
+            "每 5 小時額度約 14:57 會用完，16:08 才重置"
+        );
+        assert_eq!(
+            text(Notice::RunningOut {
+                kind: SevenDay,
+                runs_out_at: NOW + 24 * HOUR
+            }),
+            "每週額度約 1/1（五）14:20 會用完，1/4（一）09:00 才重置"
+        );
+        assert_eq!(
+            text(Notice::Restored { kind: FiveHour }),
+            "每 5 小時額度已恢復"
+        );
+        assert_eq!(text(Notice::Restored { kind: SevenDay }), "每週額度已恢復");
     }
 
     #[test]

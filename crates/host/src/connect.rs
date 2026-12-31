@@ -1,0 +1,771 @@
+//! 把橋接腳本裝進 Claude Code，以及還原。
+
+use quota_core::claude_settings::{self, PatchError};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::{fmt, fs, io};
+
+/// 路徑都相對於 Claude Code 所在位置的家目錄。
+const SETTINGS: &str = ".claude/settings.json";
+const DIR: &str = ".claude/ai-quota-monitor";
+const ORIGINAL: &str = "original-status-line.json";
+
+/// Claude Code 裝在哪裡。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Place {
+    /// 這台電腦（Windows 或 Mac）。
+    Host,
+    Wsl {
+        distro: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectError {
+    InvalidSettings,
+    InboxNotWritable,
+    Failed(String),
+}
+
+impl fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ConnectError::InvalidSettings => {
+                "Claude Code 的設定檔（~/.claude/settings.json）格式有誤，請先修正。設定沒有任何改變。"
+            }
+            ConnectError::InboxNotWritable => {
+                "WSL 無法寫入 Windows 的資料夾，請確認 WSL 裡可以使用 /mnt/c。設定沒有任何改變。"
+            }
+            ConnectError::Failed(why) => why,
+        })
+    }
+}
+
+impl std::error::Error for ConnectError {}
+
+impl From<io::Error> for ConnectError {
+    fn from(e: io::Error) -> Self {
+        ConnectError::Failed(format!("無法存取 Claude Code 的設定：{e}"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Disconnected {
+    Restored,
+    /// status line 在連接後被別人改過，所以沒有動它。
+    ChangedByOthers,
+}
+
+/// Claude Code 那一端的檔案。Windows 程式要經由 `wsl.exe` 才能正確讀寫 WSL 裡的檔案。
+pub trait Files {
+    fn read(&self, path: &str) -> io::Result<Option<String>>;
+    fn write(&self, path: &str, text: &str) -> io::Result<()>;
+    /// 刪除檔案，資料夾空了就一起刪除。檔案原本就不存在也算成功。
+    fn remove(&self, path: &str) -> io::Result<()>;
+}
+
+#[derive(Debug, Clone)]
+enum Bridge {
+    Sh,
+    PowerShell { home: String },
+}
+
+impl Bridge {
+    fn file(&self) -> &'static str {
+        match self {
+            Bridge::Sh => "bridge.sh",
+            Bridge::PowerShell { .. } => "bridge.ps1",
+        }
+    }
+
+    fn script(&self) -> &'static str {
+        match self {
+            Bridge::Sh => include_str!("../../../bridge/bridge.sh"),
+            Bridge::PowerShell { .. } => include_str!("../../../bridge/bridge.ps1"),
+        }
+    }
+
+    /// 寫進 `statusLine.command` 的指令。
+    fn command(&self) -> String {
+        match self {
+            Bridge::Sh => format!("sh \"$HOME/{DIR}/bridge.sh\""),
+            // Claude Code 可能用 Git Bash 或 PowerShell 執行，斜線在兩邊都不會被當成跳脫字元。
+            Bridge::PowerShell { home } => format!(
+                "powershell -NoProfile -ExecutionPolicy Bypass -File \"{}/{DIR}/bridge.ps1\"",
+                home.replace('\\', "/")
+            ),
+        }
+    }
+}
+
+/// 讓 Claude Code 把用量寫到 `inbox`。`stamp` 是備份檔名用的時間。
+pub fn connect(place: &Place, inbox: &Path, stamp: &str) -> Result<(), ConnectError> {
+    match place {
+        Place::Host => {
+            let (files, bridge) = host()?;
+            install(&files, bridge, &inbox.to_string_lossy(), stamp)
+        }
+        #[cfg(windows)]
+        Place::Wsl { distro } => {
+            let files = WslFiles {
+                distro: distro.clone(),
+                home: None,
+            };
+            let inbox = files.inbox_path(inbox)?;
+            install(&files, Bridge::Sh, &inbox, stamp)
+        }
+        #[cfg(not(windows))]
+        Place::Wsl { .. } => Err(no_wsl()),
+    }
+}
+
+pub fn disconnect(place: &Place, stamp: &str) -> Result<Disconnected, ConnectError> {
+    match place {
+        Place::Host => {
+            let (files, bridge) = host()?;
+            uninstall(&files, bridge, stamp)
+        }
+        #[cfg(windows)]
+        Place::Wsl { distro } => uninstall(
+            &WslFiles {
+                distro: distro.clone(),
+                home: None,
+            },
+            Bridge::Sh,
+            stamp,
+        ),
+        #[cfg(not(windows))]
+        Place::Wsl { .. } => Err(no_wsl()),
+    }
+}
+
+#[cfg(not(windows))]
+fn no_wsl() -> ConnectError {
+    ConnectError::Failed("只有 Windows 才有 WSL。".into())
+}
+
+fn host() -> Result<(HostFiles, Bridge), ConnectError> {
+    let home = std::env::home_dir()
+        .ok_or_else(|| ConnectError::Failed("找不到你的使用者資料夾。".into()))?;
+    let bridge = if cfg!(windows) {
+        Bridge::PowerShell {
+            home: home.to_string_lossy().into_owned(),
+        }
+    } else {
+        Bridge::Sh
+    };
+    Ok((HostFiles { home }, bridge))
+}
+
+fn install(
+    files: &dyn Files,
+    bridge: Bridge,
+    inbox: &str,
+    stamp: &str,
+) -> Result<(), ConnectError> {
+    let before = files.read(SETTINGS)?;
+    let text = before.as_deref().unwrap_or_default();
+    let patched = match claude_settings::connect(text, &bridge.command()) {
+        Ok(patched) => patched,
+        // 已經連接過：只更新腳本，不能動到先前記下的原本 status line。
+        Err(PatchError::AlreadyConnected) => return Ok(write_script(files, &bridge, inbox)?),
+        Err(_) => return Err(ConnectError::InvalidSettings),
+    };
+    if let Some(before) = &before {
+        files.write(&backup_path(stamp), before)?;
+    }
+    let result = write_script(files, &bridge, inbox)
+        .and_then(|()| write_original(files, patched.original.as_ref()))
+        .map_err(ConnectError::from)
+        .and_then(|()| replace_settings(files, &patched.text, before.as_deref(), stamp));
+    if result.is_err() {
+        remove_bridge(files, &bridge);
+    }
+    result
+}
+
+fn uninstall(files: &dyn Files, bridge: Bridge, stamp: &str) -> Result<Disconnected, ConnectError> {
+    let before = files.read(SETTINGS)?;
+    let original: Option<Value> = match files.read(&in_dir(ORIGINAL))? {
+        None => None,
+        Some(text) => Some(serde_json::from_str(&text).map_err(|_| {
+            ConnectError::Failed(format!(
+                "原本的 status line 記錄已損壞，無法自動還原。請用 ~/{SETTINGS}.backup- 開頭的備份手動還原。"
+            ))
+        })?),
+    };
+    let text = before.as_deref().unwrap_or_default();
+    let result = match claude_settings::disconnect(text, &bridge.command(), original.as_ref()) {
+        Ok(after) => {
+            files.write(&backup_path(stamp), text)?;
+            replace_settings(files, &after, before.as_deref(), stamp)?;
+            Disconnected::Restored
+        }
+        Err(PatchError::ChangedByOthers) => Disconnected::ChangedByOthers,
+        Err(_) => return Err(ConnectError::InvalidSettings),
+    };
+    remove_bridge(files, &bridge);
+    Ok(result)
+}
+
+fn in_dir(name: &str) -> String {
+    format!("{DIR}/{name}")
+}
+
+fn backup_path(stamp: &str) -> String {
+    format!("{SETTINGS}.backup-{stamp}")
+}
+
+fn write_script(files: &dyn Files, bridge: &Bridge, inbox: &str) -> io::Result<()> {
+    files.write(&in_dir(bridge.file()), bridge.script())?;
+    files.write(&in_dir("inbox-path"), &format!("{inbox}\n"))
+}
+
+fn write_original(files: &dyn Files, original: Option<&Value>) -> io::Result<()> {
+    // 先清掉以前留下的，避免執行到不相干的指令。
+    files.remove(&in_dir("original-command"))?;
+    files.remove(&in_dir(ORIGINAL))?;
+    let Some(original) = original else {
+        return Ok(());
+    };
+    files.write(&in_dir(ORIGINAL), &original.to_string())?;
+    match original["command"].as_str() {
+        Some(command) => files.write(&in_dir("original-command"), command),
+        None => Ok(()),
+    }
+}
+
+/// 寫入新設定並讀回來確認。有任何問題就恢復成 `before`。
+fn replace_settings(
+    files: &dyn Files,
+    after: &str,
+    before: Option<&str>,
+    stamp: &str,
+) -> Result<(), ConnectError> {
+    let why = match files
+        .write(SETTINGS, after)
+        .and_then(|()| files.read(SETTINGS))
+    {
+        Ok(Some(written)) if written == after => return Ok(()),
+        Ok(_) => "寫入後的內容不一致".into(),
+        Err(e) => e.to_string(),
+    };
+    let restored = match before {
+        Some(before) => files.write(SETTINGS, before),
+        None => files.remove(SETTINGS),
+    };
+    Err(ConnectError::Failed(match restored {
+        Ok(()) => format!("無法寫入 Claude Code 的設定（{why}），已恢復成原本的內容。"),
+        Err(_) => format!(
+            "無法寫入 Claude Code 的設定（{why}），也無法自動恢復。原本的內容備份在 ~/{}。",
+            backup_path(stamp)
+        ),
+    }))
+}
+
+fn remove_bridge(files: &dyn Files, bridge: &Bridge) {
+    for name in ["original-command", ORIGINAL, "inbox-path", bridge.file()] {
+        let _ = files.remove(&in_dir(name)); // 留下沒有用到的檔案不影響使用
+    }
+}
+
+struct HostFiles {
+    home: PathBuf,
+}
+
+impl Files for HostFiles {
+    fn read(&self, path: &str) -> io::Result<Option<String>> {
+        match fs::read_to_string(self.home.join(path)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
+    fn write(&self, path: &str, text: &str) -> io::Result<()> {
+        let path = self.home.join(path);
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(path, text) // 直接寫入會保留符號連結與權限
+    }
+
+    fn remove(&self, path: &str) -> io::Result<()> {
+        let path = self.home.join(path);
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        if let Some(dir) = path.parent() {
+            let _ = fs::remove_dir(dir); // 只有空的資料夾才會成功
+        }
+        Ok(())
+    }
+}
+
+/// 可以選擇的 WSL 發行版，第一個是預設的。Mac 與沒有 WSL 的電腦回傳空的清單。
+pub fn list_distros() -> Vec<String> {
+    #[cfg(windows)]
+    if let Ok(out) = wsl().args(["--list", "--quiet"]).output() {
+        if out.status.success() {
+            return parse_distros(&out.stdout);
+        }
+    }
+    Vec::new()
+}
+
+/// `wsl.exe` 平常輸出 UTF-16，較新的版本在設定 `WSL_UTF8` 時輸出 UTF-8。
+#[cfg(any(windows, test))]
+fn parse_distros(output: &[u8]) -> Vec<String> {
+    let text = if output.contains(&0) {
+        let units: Vec<u16> = output
+            .as_chunks()
+            .0
+            .iter()
+            .map(|b| u16::from_le_bytes(*b))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(output).into_owned()
+    };
+    text.trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        // Docker 自己用的發行版，不會有 Claude Code。
+        .filter(|name| !name.is_empty() && !name.starts_with("docker-desktop"))
+        .map(String::from)
+        .collect()
+}
+
+#[cfg(windows)]
+fn wsl() -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut command = std::process::Command::new("wsl.exe");
+    command
+        .creation_flags(CREATE_NO_WINDOW)
+        .env("WSL_UTF8", "1");
+    command
+}
+
+#[cfg(windows)]
+struct WslFiles {
+    distro: String,
+    /// 只有測試會指定，平常使用發行版裡的家目錄。
+    home: Option<String>,
+}
+
+#[cfg(windows)]
+impl WslFiles {
+    /// 在發行版裡執行固定的腳本。`args` 是 `$1`、`$2`…，檔案內容走 stdin，都不拼進腳本。
+    fn run(&self, script: &str, args: &[&str], stdin: &str) -> io::Result<std::process::Output> {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut command = wsl();
+        command.args(["-d", &self.distro, "--exec"]);
+        if let Some(home) = &self.home {
+            command.args(["env", &format!("HOME={home}")]);
+        }
+        let mut child = command
+            .args(["sh", "-c", script, "sh"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut pipe) = child.stdin.take() {
+            let _ = pipe.write_all(stdin.as_bytes()); // 腳本提早結束時，由結束代碼回報
+        }
+        child.wait_with_output()
+    }
+
+    fn check(out: std::process::Output) -> io::Result<String> {
+        if out.status.success() {
+            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+        }
+        // wsl.exe 自己的錯誤（例如找不到發行版）會寫在 stdout。
+        let text = if out.stderr.is_empty() {
+            &out.stdout
+        } else {
+            &out.stderr
+        };
+        Err(io::Error::other(format!(
+            "WSL：{}",
+            String::from_utf8_lossy(text).trim()
+        )))
+    }
+
+    /// 把 Windows 路徑換成 WSL 裡的路徑，並確認真的寫得進去。
+    fn inbox_path(&self, inbox: &Path) -> Result<String, ConnectError> {
+        const SCRIPT: &str = r#"p=$(wslpath -u "$1") && t=$p.probe.$$ && printf '' > "$t" && rm -f "$t" && printf '%s' "$p" || exit 45"#;
+        let out = self.run(SCRIPT, &[&inbox.to_string_lossy().replace('\\', "/")], "")?;
+        if out.status.code() == Some(45) {
+            return Err(ConnectError::InboxNotWritable);
+        }
+        Ok(Self::check(out)?)
+    }
+}
+
+#[cfg(windows)]
+impl Files for WslFiles {
+    fn read(&self, path: &str) -> io::Result<Option<String>> {
+        let out = self.run(
+            r#"[ -e "$HOME/$1" ] || exit 44; cat "$HOME/$1""#,
+            &[path],
+            "",
+        )?;
+        if out.status.code() == Some(44) {
+            return Ok(None);
+        }
+        Self::check(out).map(Some)
+    }
+
+    fn write(&self, path: &str, text: &str) -> io::Result<()> {
+        // 先完整收下內容，再寫進原本的檔案；用 cat 覆寫才會保留符號連結與權限。
+        const SCRIPT: &str = r#"f=$HOME/$1; t=$f.new.$$; mkdir -p "${f%/*}" && cat > "$t" && cat "$t" > "$f"; c=$?; rm -f "$t"; exit $c"#;
+        Self::check(self.run(SCRIPT, &[path], text)?).map(drop)
+    }
+
+    fn remove(&self, path: &str) -> io::Result<()> {
+        const SCRIPT: &str = r#"f=$HOME/$1; rm -f "$f" && { rmdir "${f%/*}" 2>/dev/null || :; }"#;
+        Self::check(self.run(SCRIPT, &[path], "")?).map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
+
+    const INBOX: &str = "/mnt/c/Users/王 小明/AppData/Local/ai-quota-monitor/inbox/claude.json";
+    const STAMP: &str = "20261231-142000";
+
+    /// 存在記憶體裡的檔案。`fail_write` 指定的檔案只會寫入一半然後失敗一次。
+    #[derive(Default)]
+    struct Memory {
+        files: RefCell<BTreeMap<String, String>>,
+        fail_write: Cell<Option<&'static str>>,
+    }
+
+    impl Memory {
+        fn with_settings(text: &str) -> Memory {
+            let m = Memory::default();
+            m.files.borrow_mut().insert(SETTINGS.into(), text.into());
+            m
+        }
+        fn get(&self, path: &str) -> Option<String> {
+            self.files.borrow().get(path).cloned()
+        }
+        fn settings(&self) -> String {
+            self.get(SETTINGS).unwrap()
+        }
+        fn names(&self) -> Vec<String> {
+            self.files.borrow().keys().cloned().collect()
+        }
+    }
+
+    impl Files for Memory {
+        fn read(&self, path: &str) -> io::Result<Option<String>> {
+            Ok(self.get(path))
+        }
+        fn write(&self, path: &str, text: &str) -> io::Result<()> {
+            if self.fail_write.get() == Some(path) {
+                self.fail_write.set(None);
+                self.files
+                    .borrow_mut()
+                    .insert(path.into(), text[..text.len() / 2].into());
+                return Err(io::Error::other("磁碟已滿"));
+            }
+            self.files.borrow_mut().insert(path.into(), text.into());
+            Ok(())
+        }
+        fn remove(&self, path: &str) -> io::Result<()> {
+            self.files.borrow_mut().remove(path);
+            Ok(())
+        }
+    }
+
+    const MINE: &str =
+        "{\n  \"model\": \"opus\",\n  \"statusLine\": {\n    \"type\": \"command\",\n    \
+                        \"command\": \"~/my line.sh\",\n    \"padding\": 1\n  }\n}\n";
+    const PLAIN: &str = "{\n  \"model\": \"opus\"\n}\n";
+
+    #[test]
+    fn connects_and_keeps_the_original_command() {
+        let m = Memory::with_settings(MINE);
+        install(&m, Bridge::Sh, INBOX, STAMP).unwrap();
+        let settings: Value = serde_json::from_str(&m.settings()).unwrap();
+        assert_eq!(
+            settings["statusLine"],
+            json!({
+                "type": "command",
+                "command": "sh \"$HOME/.claude/ai-quota-monitor/bridge.sh\"",
+                "padding": 1
+            })
+        );
+        assert_eq!(settings["model"], "opus");
+        let dir = ".claude/ai-quota-monitor";
+        assert_eq!(
+            m.get(&format!("{dir}/original-command")).unwrap(),
+            "~/my line.sh"
+        );
+        assert_eq!(
+            m.get(&format!("{dir}/inbox-path")).unwrap().trim_end(),
+            INBOX
+        );
+        assert!(m
+            .get(&format!("{dir}/bridge.sh"))
+            .unwrap()
+            .starts_with("#!/bin/sh\n"));
+    }
+
+    #[test]
+    fn windows_uses_powershell_with_an_absolute_path() {
+        let m = Memory::default();
+        let home = r"C:\Users\王 小明";
+        install(
+            &m,
+            Bridge::PowerShell { home: home.into() },
+            r"C:\x\claude.json",
+            STAMP,
+        )
+        .unwrap();
+        let settings: Value = serde_json::from_str(&m.settings()).unwrap();
+        assert_eq!(
+            settings["statusLine"]["command"],
+            "powershell -NoProfile -ExecutionPolicy Bypass -File \
+             \"C:/Users/王 小明/.claude/ai-quota-monitor/bridge.ps1\""
+        );
+        // Windows PowerShell 5.1 沒有 BOM 就會用系統字碼頁讀取腳本。
+        let script = m.get(".claude/ai-quota-monitor/bridge.ps1").unwrap();
+        assert!(script.starts_with('\u{feff}'));
+    }
+
+    #[test]
+    fn scripts_use_unix_line_endings() {
+        assert!(!Bridge::Sh.script().contains('\r'));
+    }
+
+    #[test]
+    fn backs_up_before_writing() {
+        let m = Memory::with_settings(MINE);
+        m.fail_write.set(Some(SETTINGS));
+        let _ = install(&m, Bridge::Sh, INBOX, STAMP);
+        // 寫入設定失敗時，備份必須已經存在。
+        assert_eq!(
+            m.get(".claude/settings.json.backup-20261231-142000")
+                .unwrap(),
+            MINE
+        );
+    }
+
+    #[test]
+    fn invalid_settings_changes_nothing() {
+        let m = Memory::with_settings("{ 壞掉的設定");
+        assert_eq!(
+            install(&m, Bridge::Sh, INBOX, STAMP),
+            Err(ConnectError::InvalidSettings)
+        );
+        assert_eq!(m.names(), [SETTINGS]);
+        assert_eq!(m.settings(), "{ 壞掉的設定");
+    }
+
+    #[test]
+    fn failure_midway_restores_backup() {
+        for fail in [SETTINGS, ".claude/ai-quota-monitor/bridge.sh"] {
+            let m = Memory::with_settings(MINE);
+            m.fail_write.set(Some(fail));
+            let result = install(&m, Bridge::Sh, INBOX, STAMP);
+            assert!(matches!(result, Err(ConnectError::Failed(_))), "{fail}");
+            assert_eq!(m.settings(), MINE, "{fail}");
+            assert!(
+                !m.names().iter().any(|n| n.starts_with(DIR)),
+                "{:?}",
+                m.names()
+            );
+        }
+    }
+
+    #[test]
+    fn failure_without_settings_file_leaves_none() {
+        let m = Memory::default();
+        m.fail_write.set(Some(SETTINGS));
+        assert!(install(&m, Bridge::Sh, INBOX, STAMP).is_err());
+        assert_eq!(m.names(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn connecting_again_keeps_the_real_original() {
+        let m = Memory::with_settings(MINE);
+        install(&m, Bridge::Sh, "/old/claude.json", STAMP).unwrap();
+        let connected = m.settings();
+        install(&m, Bridge::Sh, INBOX, "20270101-000000").unwrap();
+        assert_eq!(m.settings(), connected);
+        assert_eq!(
+            m.get(".claude/ai-quota-monitor/original-command").unwrap(),
+            "~/my line.sh"
+        );
+        assert_eq!(
+            m.get(".claude/ai-quota-monitor/inbox-path")
+                .unwrap()
+                .trim_end(),
+            INBOX
+        );
+        uninstall(&m, Bridge::Sh, STAMP).unwrap();
+        assert_eq!(m.settings(), MINE);
+    }
+
+    #[test]
+    fn disconnect_removes_bridge() {
+        for before in [MINE, PLAIN] {
+            let m = Memory::with_settings(before);
+            install(&m, Bridge::Sh, INBOX, STAMP).unwrap();
+            assert_eq!(uninstall(&m, Bridge::Sh, STAMP), Ok(Disconnected::Restored));
+            assert_eq!(m.settings(), before);
+            assert!(
+                !m.names().iter().any(|n| n.starts_with(DIR)),
+                "{:?}",
+                m.names()
+            );
+        }
+    }
+
+    #[test]
+    fn disconnect_keeps_settings_changed_by_others() {
+        let m = Memory::with_settings(MINE);
+        install(&m, Bridge::Sh, INBOX, STAMP).unwrap();
+        let changed = r#"{"statusLine":{"type":"command","command":"someone-else.sh"}}"#;
+        m.write(SETTINGS, changed).unwrap();
+        assert_eq!(
+            uninstall(&m, Bridge::Sh, STAMP),
+            Ok(Disconnected::ChangedByOthers)
+        );
+        assert_eq!(m.settings(), changed);
+        assert!(
+            !m.names().iter().any(|n| n.starts_with(DIR)),
+            "{:?}",
+            m.names()
+        );
+    }
+
+    #[test]
+    fn failed_disconnect_stays_connected() {
+        let m = Memory::with_settings(MINE);
+        install(&m, Bridge::Sh, INBOX, STAMP).unwrap();
+        let connected = m.settings();
+        m.fail_write.set(Some(SETTINGS));
+        assert!(uninstall(&m, Bridge::Sh, STAMP).is_err());
+        assert_eq!(m.settings(), connected);
+        // 橋接腳本還在，原本的 status line 才不會消失。
+        assert!(m.get(".claude/ai-quota-monitor/bridge.sh").is_some());
+        assert_eq!(uninstall(&m, Bridge::Sh, STAMP), Ok(Disconnected::Restored));
+        assert_eq!(m.settings(), MINE);
+    }
+
+    #[test]
+    fn lost_original_is_not_silently_dropped() {
+        let m = Memory::with_settings(MINE);
+        install(&m, Bridge::Sh, INBOX, STAMP).unwrap();
+        let connected = m.settings();
+        m.write(
+            ".claude/ai-quota-monitor/original-status-line.json",
+            "{ 壞掉",
+        )
+        .unwrap();
+        assert!(matches!(
+            uninstall(&m, Bridge::Sh, STAMP),
+            Err(ConnectError::Failed(_))
+        ));
+        assert_eq!(m.settings(), connected);
+    }
+
+    #[test]
+    fn host_files_write_through_symlinks_and_clean_up() {
+        let home = tempfile::tempdir().unwrap();
+        let files = HostFiles {
+            home: home.path().into(),
+        };
+        assert_eq!(files.read(SETTINGS).unwrap(), None);
+        files.write(SETTINGS, "一").unwrap();
+        assert_eq!(files.read(SETTINGS).unwrap().as_deref(), Some("一"));
+        #[cfg(unix)]
+        {
+            // 用 dotfiles 管理設定的人，settings.json 常常是符號連結。
+            let real = home.path().join("dotfiles.json");
+            std::fs::write(&real, "舊").unwrap();
+            std::fs::remove_file(home.path().join(SETTINGS)).unwrap();
+            std::os::unix::fs::symlink(&real, home.path().join(SETTINGS)).unwrap();
+            files.write(SETTINGS, "新").unwrap();
+            assert_eq!(std::fs::read_to_string(&real).unwrap(), "新");
+        }
+        files.write(&format!("{DIR}/a"), "x").unwrap();
+        files.remove(&format!("{DIR}/a")).unwrap();
+        files.remove(&format!("{DIR}/a")).unwrap(); // 已經不在也不算錯
+        assert!(!home.path().join(DIR).exists());
+        assert!(home.path().join(SETTINGS).exists());
+    }
+
+    #[test]
+    fn wsl_list_output_utf16_is_parsed() {
+        let text = "Ubuntu\r\ndocker-desktop\r\nDebian 測試\r\n\r\n";
+        let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(parse_distros(&utf16), ["Ubuntu", "Debian 測試"]);
+        let with_bom: Vec<u8> = [0xFF, 0xFE].into_iter().chain(utf16).collect();
+        assert_eq!(parse_distros(&with_bom), ["Ubuntu", "Debian 測試"]);
+        assert_eq!(parse_distros(text.as_bytes()), ["Ubuntu", "Debian 測試"]); // WSL_UTF8=1
+        assert_eq!(parse_distros(b""), Vec::<String>::new());
+    }
+
+    /// 需要真的 WSL，所以平常略過：`cargo test -p quota-host -- --ignored`
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn real_wsl_round_trip() {
+        let distro = list_distros().first().cloned().expect("沒有 WSL 發行版");
+        // 用暫存資料夾當 HOME，不碰使用者的設定。
+        let home = "/tmp/aiqm wsl 測試";
+        let files = WslFiles {
+            distro,
+            home: Some(home.into()),
+        };
+        assert_eq!(files.read(SETTINGS).unwrap(), None);
+        let text = "{\"a\": \"$HOME `x` \\\\ 'q' 中文 100%\"}\n";
+        files.write(SETTINGS, text).unwrap();
+        assert_eq!(files.read(SETTINGS).unwrap().as_deref(), Some(text));
+
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = dir.path().join("王 小明").join("claude.json");
+        assert_eq!(
+            files.inbox_path(&inbox),
+            Err(ConnectError::InboxNotWritable)
+        );
+        std::fs::create_dir(inbox.parent().unwrap()).unwrap();
+        let unix = files.inbox_path(&inbox).unwrap();
+        assert!(
+            unix.starts_with("/mnt/") && unix.ends_with("/王 小明/claude.json"),
+            "{unix}"
+        );
+        assert_eq!(
+            std::fs::read_dir(inbox.parent().unwrap()).unwrap().count(),
+            0
+        );
+
+        files.remove(SETTINGS).unwrap();
+        assert_eq!(files.read(SETTINGS).unwrap(), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn unknown_distro_is_reported() {
+        let files = WslFiles {
+            distro: "no-such-distro".into(),
+            home: None,
+        };
+        assert!(files.read(SETTINGS).is_err());
+    }
+}

@@ -121,18 +121,25 @@ pub fn panel<Tz: TimeZone>(s: &Snapshot, now: i64, tz: &Tz) -> PanelView {
     }
 }
 
+pub(crate) fn limit_name(kind: WindowKind) -> &'static str {
+    match kind {
+        WindowKind::FiveHour => "每 5 小時",
+        WindowKind::SevenDay => "每週",
+    }
+}
+
 fn limit<Tz: TimeZone>(
     kind: WindowKind,
     r: Option<&Reading>,
     st: Status,
     clock: &Clock<Tz>,
 ) -> LimitView {
-    let (name, rule) = match kind {
-        WindowKind::FiveHour => ("每 5 小時", "從第一則訊息起算"),
-        WindowKind::SevenDay => ("每週", "所有模型合計，固定時間重置"),
+    let rule = match kind {
+        WindowKind::FiveHour => "從第一則訊息起算",
+        WindowKind::SevenDay => "所有模型合計，固定時間重置",
     };
     let mut v = LimitView {
-        name: name.into(),
+        name: limit_name(kind).into(),
         rule: rule.into(),
         num: NO_NUMBER.into(),
         used_pct: None,
@@ -198,9 +205,9 @@ pub(crate) fn shown_percent(used: f64) -> u8 {
     }
 }
 
-struct Clock<'a, Tz: TimeZone> {
-    now: i64,
-    tz: &'a Tz,
+pub(crate) struct Clock<'a, Tz: TimeZone> {
+    pub(crate) now: i64,
+    pub(crate) tz: &'a Tz,
 }
 
 impl<Tz: TimeZone> Clock<'_, Tz> {
@@ -211,12 +218,12 @@ impl<Tz: TimeZone> Clock<'_, Tz> {
             .with_timezone(self.tz)
     }
 
-    fn nearest_minute(&self, t: i64) -> String {
+    pub(crate) fn nearest_minute(&self, t: i64) -> String {
         self.when(t + 30)
     }
 
     /// 今天只寫時間，其他日子加上日期：「16:30」、「1/4（一）09:00」。
-    fn when(&self, t: i64) -> String {
+    pub(crate) fn when(&self, t: i64) -> String {
         let (d, today) = (self.local(t), self.local(self.now));
         let time = format!("{:02}:{:02}", d.hour(), d.minute());
         if d.num_days_from_ce() == today.num_days_from_ce() {
