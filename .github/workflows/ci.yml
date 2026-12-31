@@ -2,6 +2,7 @@ name: CI
 
 # 每次推送只跑測試。打包只在推送 v* 或 build-* 標籤（或手動執行）時進行：
 # 私人 repository 的 macOS 分鐘數以 10 倍計算，每次都打包會很快用完免費額度。
+# v* 標籤在測試與打包都成功後，會再建立 GitHub Release；README 的下載連結指向最新的 Release。
 on:
   push:
     branches: ['**']
@@ -59,8 +60,27 @@ jobs:
         with:
           key: ${{ matrix.target }}
       - run: npm ci
-      # 沒有指定 tagName 與 releaseId，所以只上傳成 workflow artifact，不會建立 release。
+      # 沒有指定 tagName 與 releaseId，所以這一步只上傳成 workflow artifact，release 由下面的工作建立。
       - uses: tauri-apps/tauri-action@v1
         with:
           args: --target ${{ matrix.target }}
           uploadWorkflowArtifacts: true
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+      # 檔名不含版本號，`releases/latest/download/<檔名>` 才會永遠指向最新版。改檔名要一起改 README。
+      - name: 建立 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mv windows-x64-nsis/*-setup.exe AI-Quota-Monitor-Windows.exe
+          mv darwin-aarch64-dmg/*.dmg AI-Quota-Monitor-Mac-Apple-Silicon.dmg
+          mv darwin-x64-dmg/*.dmg AI-Quota-Monitor-Mac-Intel.dmg
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "AI 額度監控 ${GITHUB_REF_NAME#v}" --generate-notes AI-Quota-Monitor-*

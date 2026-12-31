@@ -1,6 +1,6 @@
 [package]
 name = "ai-quota-monitor"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 publish = false
 description = "AI 額度監控小視窗"

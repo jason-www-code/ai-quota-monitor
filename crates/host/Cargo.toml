@@ -1,6 +1,6 @@
 [package]
 name = "quota-host"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 publish = false
 description = "AI 額度監控會碰到檔案與系統指令的部分。不依賴 Tauri，方便在三個系統上測試。"
