@@ -1,0 +1,15 @@
+[package]
+name = "quota-host"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "AI 額度監控會碰到檔案與系統指令的部分。不依賴 Tauri，方便在三個系統上測試。"
+
+[dependencies]
+quota-core = { path = "../core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tempfile = "3"

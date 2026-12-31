@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "小視窗只需要接收事件；其他功能都經由本程式自己的指令。",
+  "windows": ["main"],
+  "permissions": ["core:event:default"]
+}

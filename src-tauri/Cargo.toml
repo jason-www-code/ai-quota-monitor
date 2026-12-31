@@ -1,0 +1,21 @@
+[package]
+name = "ai-quota-monitor"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Claude 額度監控小視窗"
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+quota-core = { path = "../crates/core" }
+quota-host = { path = "../crates/host" }
+tauri = { version = "2", features = ["tray-icon"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+

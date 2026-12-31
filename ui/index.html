@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI 額度監控</title>
+<link rel="stylesheet" href="./style.css">
+<script type="module" src="./main.ts"></script>
+</head>
+<body>
+<main id="usage" class="view">
+  <header class="bar">
+    <h1>Claude Pro</h1>
+  </header>
+  <div class="limits">
+    <section class="limit" id="five_hour"></section>
+    <section class="limit" id="seven_day"></section>
+  </div>
+  <footer id="footer"></footer>
+</main>
+
+<template id="limit">
+  <div class="top">
+    <div>
+      <h2 data-name></h2>
+      <div class="rule" data-rule></div>
+    </div>
+    <div class="num" data-num></div>
+  </div>
+  <div class="meter" data-meter role="img">
+    <div class="used" data-used></div>
+    <div class="time" data-time></div>
+  </div>
+  <div>
+    <div class="reset" data-reset></div>
+    <div class="note" data-note></div>
+  </div>
+</template>
+</body>
+</html>

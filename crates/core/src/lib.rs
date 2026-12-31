@@ -5,5 +5,6 @@ pub mod icon;
 pub mod notify;
 pub mod placement;
 pub mod status;
+pub mod toggle;
 pub mod usage;
 pub mod view;

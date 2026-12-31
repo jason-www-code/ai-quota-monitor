@@ -1,0 +1,65 @@
+@import '@fontsource/barlow/latin-400.css';
+@import '@fontsource/barlow/latin-500.css';
+@import '@fontsource/barlow/latin-600.css';
+@import '@fontsource/barlow/latin-700.css';
+
+:root {
+  --ink: #16202b;
+  --body: #3b4754;
+  --muted: #55616e;
+  --warn: #a33f08;
+  --blue: #2457c5;
+  --orange: #b8480a;
+  --grey: #7a8794;
+  --track: #dce3ea;
+  --line: #d3dae1;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+html, body { height: 100%; }
+
+body {
+  margin: 0;
+  overflow: hidden;
+  background: #fff;
+  color: var(--ink);
+  font: 14px/1.5 Barlow, 'Noto Sans TC', 'PingFang TC', 'Microsoft JhengHei', sans-serif;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+  cursor: default;
+}
+
+h1, h2, p { margin: 0; }
+
+.view { height: 100%; display: flex; flex-direction: column; border: 1px solid var(--line); }
+
+.bar { display: flex; align-items: center; justify-content: space-between; min-height: 50px; padding: 6px 8px 0 20px; }
+.bar h1 { font-size: 16px; font-weight: 700; }
+
+.limits { flex: 1; display: flex; flex-direction: column; padding: 0 20px; }
+.limit { flex: 1; display: flex; flex-direction: column; justify-content: center; gap: 9px; border-bottom: 1px solid var(--line); }
+#five_hour { flex-grow: 1.1; }
+
+.top { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.top h2 { font-size: 16px; line-height: 1.4; font-weight: 700; }
+.rule { font-size: 13px; color: var(--muted); }
+.num { font-size: 30px; line-height: 1; font-weight: 600; }
+#five_hour .num { font-size: 46px; }
+
+.meter { position: relative; height: 14px; margin: 3px 0; border-radius: 3px; background: var(--track); }
+.used { position: absolute; inset: 0 auto 0 0; border-radius: 3px; background: var(--blue); }
+.time { position: absolute; top: -5px; bottom: -5px; width: 3px; margin-left: -1px; background: var(--ink); box-shadow: 0 0 0 2px #fff; }
+
+.reset { font-weight: 500; }
+.note { min-height: 1.5em; color: var(--muted); }
+
+[data-tone='orange'] .used { background: var(--orange); }
+[data-tone='orange'] .note { color: var(--warn); }
+[data-tone='grey'] .used { background: var(--grey); }
+[data-tone='grey'] .num, [data-tone='empty'] .num { color: var(--muted); }
+[data-tone='empty'] .meter { height: 12px; border: 1px dashed var(--grey); background: none; }
+[data-tone='empty'] .used, [data-tone='empty'] .time { display: none; }
+
+footer { padding: 11px 20px 12px; font-size: 13px; color: var(--muted); }
