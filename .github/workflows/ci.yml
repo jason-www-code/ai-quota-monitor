@@ -27,3 +27,7 @@ jobs:
       - name: 橋接腳本測試（sh）
         if: runner.os != 'Windows'
         run: sh tests/bridge.test.sh
+      - name: 橋接腳本測試（PowerShell）
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\bridge.test.ps1
