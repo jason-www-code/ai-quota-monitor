@@ -1,0 +1,6 @@
+# 橋接腳本會內嵌進程式並在 WSL／Mac 執行，換行一定要是 LF。
+* text=auto eol=lf
+*.woff2 binary
+*.png binary
+*.ico binary
+*.icns binary
