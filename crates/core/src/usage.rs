@@ -74,7 +74,7 @@ pub fn parse_statusline(json: &str, seen_at: i64) -> Result<Snapshot, ParseError
         let used = w["used_percentage"]
             .as_f64()
             .filter(|p| (0.0..=100.0).contains(p))?;
-        let resets_at = w["resets_at"].as_i64()?;
+        let resets_at = w["resets_at"].as_i64().filter(|t| *t > 0)?;
         Some(Reading {
             used,
             resets_at,
@@ -184,6 +184,8 @@ mod tests {
             r#"{"used_percentage":"38","resets_at":1798716600}"#,
             r#"{"used_percentage":38}"#,
             r#"{"used_percentage":38,"resets_at":null}"#,
+            r#"{"used_percentage":38,"resets_at":0}"#,
+            r#"{"used_percentage":38,"resets_at":-9223372036854775808}"#,
             r#"[]"#,
         ] {
             let s = parse_statusline(&json(bad, OK_WINDOW), 7).unwrap();
