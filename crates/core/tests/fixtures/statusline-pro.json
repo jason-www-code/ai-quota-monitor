@@ -1,0 +1,75 @@
+{
+  "session_id": "00000000-0000-4000-8000-000000000001",
+  "transcript_path": "/home/user/.claude/projects/-home-user-project/00000000-0000-4000-8000-000000000001.jsonl",
+  "cwd": "/home/user/project",
+  "scratchpad_dir": "/tmp/scratchpad",
+  "prompt_id": "00000000-0000-4000-8000-000000000002",
+  "effort": {
+    "level": "xhigh"
+  },
+  "session_name": "範例對話",
+  "model": {
+    "id": "claude-opus-5-6",
+    "display_name": "Opus 5.6"
+  },
+  "workspace": {
+    "current_dir": "/home/user/project",
+    "project_dir": "/home/user/project",
+    "added_dirs": []
+  },
+  "version": "2.1.358",
+  "output_style": {
+    "name": "default"
+  },
+  "cost": {
+    "total_cost_usd": 6.416935365,
+    "total_duration_ms": 10246600,
+    "total_api_duration_ms": 1573838,
+    "total_lines_added": 914,
+    "total_lines_removed": 0
+  },
+  "context_window": {
+    "total_input_tokens": 107614,
+    "total_output_tokens": 8,
+    "context_window_size": 1000000,
+    "current_usage": {
+      "input_tokens": 2,
+      "output_tokens": 8,
+      "cache_creation_input_tokens": 737,
+      "cache_read_input_tokens": 106875
+    },
+    "used_percentage": 27,
+    "remaining_percentage": 73
+  },
+  "exceeds_200k_tokens": false,
+  "prompt_cache": {
+    "warm": true,
+    "caching_observed": true,
+    "ttl": "1h",
+    "expires_at": 1798715608,
+    "requests": 33,
+    "misses": 1,
+    "expected_rebuilds": 0,
+    "hit_ratio": 0.9327263366700104,
+    "cache_write_tokens": 334173,
+    "miss_recache_tokens": 48993,
+    "last_miss_at": 1798711876,
+    "last_miss_cause": null,
+    "miss_causes": {},
+    "recache_tokens_if_cold": 106877
+  },
+  "fast_mode": false,
+  "thinking": {
+    "enabled": true
+  },
+  "rate_limits": {
+    "five_hour": {
+      "used_percentage": 18,
+      "resets_at": 1798716600
+    },
+    "seven_day": {
+      "used_percentage": 1,
+      "resets_at": 1799308800
+    }
+  }
+}
