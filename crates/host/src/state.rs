@@ -3,33 +3,110 @@
 use crate::connect::Place;
 use crate::inbox;
 use chrono::TimeZone;
-use quota_core::notify::{due_notices, Notice, NotifyState, Prefs};
-use quota_core::usage::{parse_statusline, Snapshot};
-use quota_core::view::{panel, PanelView};
+use quota_core::notify::{due_notices, message, NotifyState, Prefs};
+use quota_core::poll::Poll;
+use quota_core::tool::{Account, Pool, ReadError, Tool};
+use quota_core::usage::{parse_statusline, Snapshot, WindowKind};
+use quota_core::view::{panel, PanelView, Source};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::{fs, io};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppState {
+    /// 連接成功的工具。只有這些會顯示。
+    pub links: BTreeMap<Tool, Link>,
+    pub prefs: Prefs,
+}
+
+/// 一個已連接的工具。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Link {
+    /// 工具裝在哪裡。
+    pub place: Place,
+    #[serde(default)]
+    pub plan: Option<String>,
+    #[serde(default)]
+    pub pools: BTreeMap<Pool, PoolState>,
+    /// 最近一次讀取失敗的原因。重新開啟程式會再讀一次，所以不必保存。
+    #[serde(skip)]
+    pub trouble: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PoolState {
     pub snapshot: Snapshot,
     pub notify: NotifyState,
-    pub prefs: Prefs,
-    /// Claude Code 的位置。`None` 表示還沒連接。
-    pub connection: Option<Place>,
+}
+
+impl Link {
+    fn new(place: Place) -> Link {
+        Link {
+            place,
+            plan: None,
+            pools: BTreeMap::new(),
+            trouble: None,
+        }
+    }
+
+    /// 換成新讀到的額度，保留已經通知過的紀錄。
+    fn accept(&mut self, account: Account) {
+        self.trouble = None;
+        self.plan = account.plan;
+        let mut old = std::mem::take(&mut self.pools);
+        for (pool, snapshot) in account.pools {
+            let notify = old.remove(&pool).unwrap_or_default().notify;
+            self.pools.insert(pool, PoolState { snapshot, notify });
+        }
+    }
+}
+
+impl AppState {
+    fn view<Tz: TimeZone>(&self, now: i64, tz: &Tz) -> PanelView {
+        let sources: Vec<_> = self
+            .links
+            .iter()
+            .map(|(tool, link)| Source {
+                tool: *tool,
+                plan: link.plan.clone(),
+                pools: link
+                    .pools
+                    .iter()
+                    .map(|(pool, p)| (*pool, p.snapshot.clone()))
+                    .collect(),
+                trouble: link.trouble.clone(),
+            })
+            .collect();
+        panel(&sources, now, tz)
+    }
 }
 
 /// 程式執行期間的狀態，每次改變都會寫回檔案。
 pub struct Store {
     dir: PathBuf,
     state: Mutex<AppState>,
+    polls: Mutex<Polls>,
+}
+
+#[derive(Default)]
+struct Polls {
+    each: BTreeMap<Tool, Poll>,
+    /// 最近一次打開小視窗的時間。
+    asked_at: i64,
 }
 
 pub struct Tick {
     pub view: PanelView,
-    pub notices: Vec<Notice>,
+    /// 要發出的通知內文。
+    pub notices: Vec<String>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Store {
@@ -38,6 +115,7 @@ impl Store {
         let store = Store {
             dir: dir.into(),
             state: Mutex::new(load(&dir.join("state.json"))),
+            polls: Mutex::default(),
         };
         if let Some(inbox_dir) = store.inbox().parent() {
             if let Err(e) = fs::create_dir_all(inbox_dir) {
@@ -52,11 +130,11 @@ impl Store {
     }
 
     pub fn read<T>(&self, f: impl FnOnce(&AppState) -> T) -> T {
-        f(&self.state.lock().unwrap_or_else(PoisonError::into_inner))
+        f(&lock(&self.state))
     }
 
     pub fn update<T>(&self, f: impl FnOnce(&mut AppState) -> T) -> T {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = lock(&self.state);
         let before = state.clone();
         let result = f(&mut state);
         if *state != before {
@@ -68,18 +146,99 @@ impl Store {
         result
     }
 
+    pub fn view<Tz: TimeZone>(&self, now: i64, tz: &Tz) -> PanelView {
+        self.read(|s| s.view(now, tz))
+    }
+
+    /// 記下連接成功的工具。Claude 的數字之後才會送來，其他工具在連接時就已經讀到。
+    pub fn link(&self, tool: Tool, place: Place, account: Option<Account>, now: i64) {
+        lock(&self.polls)
+            .each
+            .entry(tool)
+            .or_default()
+            .record(now, None);
+        self.update(|s| {
+            let link = s.links.entry(tool).or_insert(Link::new(place.clone()));
+            link.place = place;
+            match account {
+                Some(account) => link.accept(account),
+                None => drop(link.pools.entry(Pool::Claude).or_default()),
+            }
+        });
+    }
+
+    /// 取消連接，並刪掉這個工具的資料。
+    pub fn unlink(&self, tool: Tool) {
+        self.update(|s| s.links.remove(&tool));
+    }
+
+    /// 小視窗打開了，盡快更新數字。
+    pub fn ask(&self, now: i64) {
+        lock(&self.polls).asked_at = now;
+    }
+
+    /// 現在該不該讀取這個工具的額度。要讀取時回傳它的位置。
+    pub fn poll_due(&self, tool: Tool, now: i64) -> Option<Place> {
+        let (place, reset_at) = self.read(|s| {
+            let link = s.links.get(&tool)?;
+            // 讀到之後才發生的重置，表示手上的數字已經不能用。
+            let reset_at = link
+                .pools
+                .values()
+                .flat_map(|p| WindowKind::ALL.map(|kind| p.snapshot.get(kind)))
+                .flatten()
+                .filter(|r| r.seen_at < r.resets_at && r.resets_at <= now)
+                .map(|r| r.resets_at)
+                .max();
+            Some((link.place.clone(), reset_at))
+        })?;
+        let mut polls = lock(&self.polls);
+        let asked_at = polls.asked_at;
+        let poll = polls.each.entry(tool).or_default();
+        poll.due(now, asked_at, reset_at).then_some(place)
+    }
+
+    /// 記下讀取的結果。失敗時保留上一次的數字。
+    pub fn record(&self, tool: Tool, result: Result<Account, ReadError>, now: i64) {
+        lock(&self.polls)
+            .each
+            .entry(tool)
+            .or_default()
+            .record(now, result.as_ref().err());
+        self.update(|s| {
+            // 讀取期間可能已經取消連接。
+            let Some(link) = s.links.get_mut(&tool) else {
+                return;
+            };
+            match result {
+                Ok(account) => link.accept(account),
+                Err(e) => link.trouble = Some(e.message(tool)),
+            }
+        });
+    }
+
     /// 收取新資料，算出現在要顯示的內容與要發的通知。
     pub fn tick<Tz: TimeZone>(&self, now: i64, tz: &Tz) -> Tick {
         let arrived = inbox::take(&self.inbox())
             .and_then(|(text, seen_at)| parse_statusline(&text, seen_at.min(now)).ok());
         inbox::sweep(&self.inbox(), now);
         self.update(|s| {
-            if let Some(new) = arrived {
-                s.snapshot.absorb(new);
+            if let (Some(new), Some(link)) = (arrived, s.links.get_mut(&Tool::Claude)) {
+                let pool = link.pools.entry(Pool::Claude).or_default();
+                pool.snapshot.absorb(new);
             }
-            let notices = due_notices(&s.snapshot, &mut s.notify, s.prefs, now);
+            let mut notices = Vec::new();
+            for link in s.links.values_mut() {
+                for (pool, p) in &mut link.pools {
+                    let due = due_notices(&p.snapshot, &mut p.notify, s.prefs, now);
+                    let texts = due
+                        .into_iter()
+                        .map(|notice| message(*pool, notice, &p.snapshot, now, tz));
+                    notices.extend(texts);
+                }
+            }
             Tick {
-                view: panel(&s.snapshot, now, tz),
+                view: s.view(now, tz),
                 notices,
             }
         })
@@ -88,10 +247,39 @@ impl Store {
 
 /// 檔案不存在或損毀時使用預設值。
 pub fn load(path: &Path) -> AppState {
-    fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    let Ok(bytes) = fs::read(path) else {
+        return AppState::default();
+    };
+    let mut state: AppState = serde_json::from_slice(&bytes).unwrap_or_default();
+    if let Ok(old) = serde_json::from_slice::<FirstVersion>(&bytes) {
+        state
+            .links
+            .entry(Tool::Claude)
+            .or_insert_with(|| old.into());
+    }
+    state
+}
+
+/// 0.1.0 只有 Claude，直接放在最外層。
+#[derive(Deserialize)]
+struct FirstVersion {
+    connection: Place,
+    #[serde(default)]
+    snapshot: Snapshot,
+    #[serde(default)]
+    notify: NotifyState,
+}
+
+impl From<FirstVersion> for Link {
+    fn from(old: FirstVersion) -> Link {
+        let mut link = Link::new(old.connection);
+        let pool = PoolState {
+            snapshot: old.snapshot,
+            notify: old.notify,
+        };
+        link.pools.insert(Pool::Claude, pool);
+        link
+    }
 }
 
 /// 先寫暫存檔再改名，中途斷電也不會留下寫一半的檔案。
@@ -112,17 +300,56 @@ mod tests {
 
     fn sample() -> AppState {
         let mut s = AppState::default();
-        s.snapshot.five_hour = Some(Reading {
-            used: 38.5,
-            resets_at: 200,
-            seen_at: 100,
-            session_id: "a".into(),
-        });
         s.prefs.restored = false;
-        s.connection = Some(Place::Wsl {
-            distro: "Ubuntu".into(),
-        });
+        let mut claude = Link::new(ubuntu());
+        claude.pools.entry(Pool::Claude).or_default().snapshot = Snapshot {
+            five_hour: reading(38.5, 200, 100),
+            seven_day: None,
+        };
+        s.links.insert(Tool::Claude, claude);
+        let mut agy = Link::new(Place::Host);
+        agy.plan = Some("X".into());
+        agy.pools.insert(Pool::AgyOther, PoolState::default());
+        s.links.insert(Tool::Agy, agy);
         s
+    }
+
+    fn ubuntu() -> Place {
+        Place::Wsl {
+            distro: "Ubuntu".into(),
+        }
+    }
+
+    fn reading(used: f64, resets_at: i64, seen_at: i64) -> Option<Reading> {
+        Some(Reading {
+            used,
+            resets_at,
+            seen_at,
+            session_id: String::new(),
+        })
+    }
+
+    fn codex(used: f64, resets_at: i64, seen_at: i64) -> Account {
+        let snapshot = Snapshot {
+            five_hour: reading(used, resets_at, seen_at),
+            seven_day: None,
+        };
+        Account {
+            plan: Some("ChatGPT Plus".into()),
+            pools: vec![(Pool::Codex, snapshot)],
+        }
+    }
+
+    /// 已經連接 Claude 的程式。
+    fn with_claude(dir: &Path) -> Store {
+        let store = Store::open(dir);
+        store.link(Tool::Claude, ubuntu(), None, NOW);
+        store
+    }
+
+    fn numbers(view: &PanelView) -> Vec<&str> {
+        let limits = view.tools.iter().flat_map(|t| &t.limits);
+        limits.map(|l| l.num.as_str()).collect()
     }
 
     #[test]
@@ -140,7 +367,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");
         assert_eq!(load(&path), AppState::default());
-        for damaged in ["", "{", "[]", "{\"snapshot\": 3}"] {
+        for damaged in ["", "{", "[]", "{\"links\": 3}"] {
             fs::write(&path, damaged).unwrap();
             assert_eq!(load(&path), AppState::default(), "{damaged}");
         }
@@ -165,16 +392,13 @@ mod tests {
     fn tick_shows_new_numbers_and_remembers_them() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("ai-quota-monitor");
-        let store = Store::open(&data);
+        let store = with_claude(&data);
         assert_eq!(store.inbox(), data.join("inbox").join("claude.json"));
-        assert_eq!(store.tick(NOW, &Utc).view.five_hour.num, "–");
+        assert_eq!(numbers(&store.tick(NOW, &Utc).view), ["–", "–"]);
 
         deliver(&store, PRO, NOW - 5);
         let view = store.tick(NOW, &Utc).view;
-        assert_eq!(
-            (view.five_hour.num.as_str(), view.seven_day.num.as_str()),
-            ("18%", "1%")
-        );
+        assert_eq!(numbers(&view), ["剩 82%", "剩 99%"]);
         assert!(!store.inbox().exists());
 
         let reopened = Store::open(&data);
@@ -187,7 +411,7 @@ mod tests {
     #[test]
     fn broken_inbox_keeps_the_last_numbers() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path());
+        let store = with_claude(dir.path());
         deliver(&store, PRO, NOW);
         let before = store.tick(NOW, &Utc).view;
         deliver(&store, "{ 寫到一半", NOW);
@@ -225,24 +449,30 @@ mod tests {
     #[test]
     fn file_time_in_the_future_counts_as_now() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path());
+        let store = with_claude(dir.path());
         deliver(&store, PRO, NOW + 3_600);
         store.tick(NOW, &Utc);
-        assert_eq!(
-            store.read(|s| s.snapshot.five_hour.as_ref().unwrap().seen_at),
-            NOW
-        );
+        let seen_at = store.read(|s| {
+            let pool = &s.links[&Tool::Claude].pools[&Pool::Claude];
+            pool.snapshot.five_hour.as_ref().unwrap().seen_at
+        });
+        assert_eq!(seen_at, NOW);
     }
 
     #[test]
     fn tick_reports_notices_once_even_after_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path());
+        let store = with_claude(dir.path());
         let fast = r#"{"session_id":"a","rate_limits":{"five_hour":{"used_percentage":84,"resets_at":1798718490}}}"#;
         deliver(&store, fast, NOW); // 已過 192 分鐘
-        assert_eq!(store.tick(NOW, &Utc).notices.len(), 1);
-        assert_eq!(store.tick(NOW + 2, &Utc).notices, []);
-        assert_eq!(Store::open(dir.path()).tick(NOW + 4, &Utc).notices, []);
+        let first = store.tick(NOW, &Utc).notices;
+        assert!(first[0].starts_with("Claude 每 5 小時額度約 "), "{first:?}");
+        assert_eq!(first.len(), 1);
+        assert!(store.tick(NOW + 2, &Utc).notices.is_empty());
+        assert!(Store::open(dir.path())
+            .tick(NOW + 4, &Utc)
+            .notices
+            .is_empty());
     }
 
     #[test]
@@ -253,5 +483,141 @@ mod tests {
         let s = load(&path);
         assert!(!s.prefs.running_out);
         assert!(s.prefs.restored);
+    }
+
+    #[test]
+    fn first_version_keeps_its_connection_and_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let old = r#"{
+            "snapshot": {"five_hour": {"used": 31.0, "resets_at": 1798716600, "seen_at": 1798712000, "session_id": "a"}, "seven_day": null},
+            "notify": {"five_hour": {"warned": 1798716600, "spent": null}},
+            "prefs": {"running_out": false, "restored": true},
+            "connection": {"kind": "wsl", "distro": "Ubuntu"}
+        }"#;
+        fs::write(&path, old).unwrap();
+        let s = load(&path);
+        assert!(!s.prefs.running_out);
+        let link = &s.links[&Tool::Claude];
+        assert_eq!(link.place, ubuntu());
+        let pool = &link.pools[&Pool::Claude];
+        assert_eq!(pool.snapshot.five_hour.as_ref().unwrap().used, 31.0);
+        assert_ne!(pool.notify, NotifyState::default());
+
+        // 還沒連接的 0.1.0 沒有東西要保留。
+        fs::write(&path, r#"{"prefs":{},"connection":null}"#).unwrap();
+        assert_eq!(load(&path), AppState::default());
+        // 新版存過之後，不能再把舊的連接變回來。
+        save(&path, &AppState::default()).unwrap();
+        assert!(load(&path).links.is_empty());
+    }
+
+    #[test]
+    fn only_connected_tools_are_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path());
+        assert!(store.tick(NOW, &Utc).view.tools.is_empty());
+
+        store.link(Tool::Codex, ubuntu(), Some(codex(41.0, NOW + 60, NOW)), NOW);
+        // 沒有連接 Claude 時，就算收到資料也不顯示，而且一樣要刪掉。
+        deliver(&store, PRO, NOW);
+        let view = store.tick(NOW, &Utc).view;
+        let shown: Vec<_> = view.tools.iter().map(|t| t.tool).collect();
+        assert_eq!(shown, [Tool::Codex]);
+        assert!(!store.inbox().exists());
+
+        store.link(Tool::Claude, ubuntu(), None, NOW);
+        let view = store.tick(NOW, &Utc).view;
+        let shown: Vec<_> = view.tools.iter().map(|t| t.tool).collect();
+        assert_eq!(shown, [Tool::Claude, Tool::Codex]);
+
+        store.unlink(Tool::Codex);
+        store.unlink(Tool::Claude);
+        assert!(store.tick(NOW, &Utc).view.tools.is_empty());
+        let saved = fs::read_to_string(dir.path().join("state.json")).unwrap();
+        assert!(!saved.contains("41"), "{saved}");
+    }
+
+    #[test]
+    fn connecting_claude_again_keeps_its_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = with_claude(dir.path());
+        deliver(&store, PRO, NOW);
+        store.tick(NOW, &Utc);
+        store.link(Tool::Claude, Place::Host, None, NOW);
+        assert_eq!(numbers(&store.view(NOW, &Utc)), ["剩 82%", "剩 99%"]);
+        assert_eq!(
+            store.read(|s| s.links[&Tool::Claude].place.clone()),
+            Place::Host
+        );
+    }
+
+    #[test]
+    fn polling_follows_the_schedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path());
+        assert_eq!(store.poll_due(Tool::Codex, NOW), None); // 沒有連接就不讀
+
+        let reset = NOW + 120;
+        store.link(Tool::Codex, ubuntu(), Some(codex(41.0, reset, NOW)), NOW);
+        assert_eq!(store.poll_due(Tool::Codex, NOW + 90), None);
+        store.ask(NOW + 80);
+        assert_eq!(store.poll_due(Tool::Codex, NOW + 90), Some(ubuntu()));
+        assert_eq!(store.poll_due(Tool::Agy, NOW + 90), None);
+
+        store.record(Tool::Codex, Ok(codex(42.0, reset, NOW + 90)), NOW + 90);
+        assert_eq!(numbers(&store.view(NOW + 90, &Utc)), ["剩 58%"]);
+        assert_eq!(store.poll_due(Tool::Codex, NOW + 140), None);
+        assert_eq!(store.poll_due(Tool::Codex, NOW + 150), Some(ubuntu())); // 剛重置
+
+        // 重新開啟程式時馬上讀一次。
+        let reopened = Store::open(dir.path());
+        assert_eq!(reopened.poll_due(Tool::Codex, NOW + 91), Some(ubuntu()));
+    }
+
+    #[test]
+    fn failed_poll_keeps_the_last_numbers_and_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path());
+        let account = codex(41.0, NOW + 9_000, NOW);
+        store.link(Tool::Codex, ubuntu(), Some(account.clone()), NOW);
+        store.record(Tool::Codex, Err(ReadError::SignedOut), NOW + 300);
+        let view = store.view(NOW + 300, &Utc);
+        assert_eq!(numbers(&view), ["剩 59%"]);
+        assert!(
+            view.footer.contains("Codex CLI 還沒登入"),
+            "{}",
+            view.footer
+        );
+        assert_eq!(store.poll_due(Tool::Codex, NOW + 99_999), None);
+
+        // 重新連接後恢復正常。
+        store.link(Tool::Codex, ubuntu(), Some(account), NOW + 400);
+        assert!(!store.view(NOW + 400, &Utc).footer.contains("登入"));
+        assert_eq!(store.poll_due(Tool::Codex, NOW + 700), Some(ubuntu()));
+    }
+
+    #[test]
+    fn result_after_disconnecting_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path());
+        store.record(Tool::Codex, Ok(codex(41.0, NOW + 60, NOW)), NOW);
+        assert!(store.view(NOW, &Utc).tools.is_empty());
+    }
+
+    #[test]
+    fn notices_survive_new_readings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path());
+        // 已過 192 分鐘、用了 84%。
+        let fast = |seen_at| codex(84.0, NOW + 6_480, seen_at);
+        store.link(Tool::Codex, ubuntu(), Some(fast(NOW)), NOW);
+        let notices = store.tick(NOW, &Utc).notices;
+        assert!(
+            notices[0].starts_with("Codex 每 5 小時額度約 "),
+            "{notices:?}"
+        );
+        store.record(Tool::Codex, Ok(fast(NOW + 300)), NOW + 300);
+        assert!(store.tick(NOW + 300, &Utc).notices.is_empty());
     }
 }

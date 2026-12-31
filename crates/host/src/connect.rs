@@ -1,6 +1,7 @@
 //! 把橋接腳本裝進 Claude Code，以及還原。
 
 use quota_core::claude_settings::{self, PatchError};
+use quota_core::tool::{ReadError, Tool};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -24,6 +25,7 @@ pub enum Place {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectError {
+    NotInstalled,
     InvalidSettings,
     InboxNotWritable,
     Failed(String),
@@ -32,6 +34,9 @@ pub enum ConnectError {
 impl fmt::Display for ConnectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            ConnectError::NotInstalled => {
+                return f.write_str(&ReadError::NotInstalled.message(Tool::Claude))
+            }
             ConnectError::InvalidSettings => {
                 "Claude Code 的設定檔（~/.claude/settings.json）格式有誤，請先修正。設定沒有任何改變。"
             }
@@ -103,9 +108,11 @@ impl Bridge {
 
 /// 讓 Claude Code 把用量寫到 `inbox`。`stamp` 是備份檔名用的時間。
 pub fn connect(place: &Place, inbox: &Path, stamp: &str) -> Result<(), ConnectError> {
+    let installed = || crate::query::has_claude(place);
     match place {
         Place::Host => {
             let (files, bridge) = host()?;
+            require_claude(&files, installed)?;
             install(&files, bridge, &inbox.to_string_lossy(), stamp)
         }
         #[cfg(windows)]
@@ -114,6 +121,7 @@ pub fn connect(place: &Place, inbox: &Path, stamp: &str) -> Result<(), ConnectEr
                 distro: distro.clone(),
                 home: None,
             };
+            require_claude(&files, installed)?;
             let inbox = files.inbox_path(inbox)?;
             install(&files, Bridge::Sh, &inbox, stamp)
         }
@@ -158,6 +166,15 @@ fn host() -> Result<(HostFiles, Bridge), ConnectError> {
         Bridge::Sh
     };
     Ok((HostFiles { home }, bridge))
+}
+
+/// 沒有裝 Claude Code 的地方，寫了設定也不會有數字。有設定檔就一定用過，不必再執行它。
+fn require_claude(files: &dyn Files, installed: impl FnOnce() -> bool) -> Result<(), ConnectError> {
+    if files.read(SETTINGS)?.is_some() || installed() {
+        Ok(())
+    } else {
+        Err(ConnectError::NotInstalled)
+    }
 }
 
 fn install(
@@ -339,15 +356,21 @@ fn parse_distros(output: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// `wsl.exe` 只有 Windows 才有，其他系統執行時會得到「找不到」。
+pub(crate) fn wsl() -> std::process::Command {
+    let mut command = std::process::Command::new("wsl.exe");
+    command.env("WSL_UTF8", "1");
+    #[cfg(windows)]
+    hide_console(&mut command);
+    command
+}
+
+/// 執行命令列程式時不要跳出黑色視窗。
 #[cfg(windows)]
-fn wsl() -> std::process::Command {
+pub(crate) fn hide_console(command: &mut std::process::Command) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut command = std::process::Command::new("wsl.exe");
-    command
-        .creation_flags(CREATE_NO_WINDOW)
-        .env("WSL_UTF8", "1");
-    command
+    command.creation_flags(CREATE_NO_WINDOW);
 }
 
 #[cfg(windows)]
@@ -493,6 +516,18 @@ mod tests {
         "{\n  \"model\": \"opus\",\n  \"statusLine\": {\n    \"type\": \"command\",\n    \
                         \"command\": \"~/my line.sh\",\n    \"padding\": 1\n  }\n}\n";
     const PLAIN: &str = "{\n  \"model\": \"opus\"\n}\n";
+
+    #[test]
+    fn claude_code_must_be_there() {
+        let empty = Memory::default();
+        assert_eq!(
+            require_claude(&empty, || false),
+            Err(ConnectError::NotInstalled)
+        );
+        assert_eq!(require_claude(&empty, || true), Ok(()));
+        let used = Memory::with_settings("{}");
+        assert_eq!(require_claude(&used, || unreachable!()), Ok(()));
+    }
 
     #[test]
     fn connects_and_keeps_the_original_command() {

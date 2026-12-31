@@ -48,10 +48,7 @@ impl Look {
         let Some(tray) = app.tray_by_id(ID) else {
             return Ok(());
         };
-        let (five, week) = (
-            Bar::from(&self.view.five_hour),
-            Bar::from(&self.view.seven_day),
-        );
+        let [five, week] = self.view.lead.each_ref().map(|v| Bar::from(v.as_ref()));
         let pixels = draw(five, week, self.size, self.palette);
         let image = Image::new_owned(pixels, self.size, self.size);
         if cfg!(target_os = "macos") {

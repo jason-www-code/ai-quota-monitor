@@ -7,7 +7,7 @@ pub fn send(app: &AppHandle, text: &str) {
     if let Err(e) = app
         .notification()
         .builder()
-        .title("Claude 額度")
+        .title("AI 額度監控")
         .body(text)
         .show()
     {

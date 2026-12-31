@@ -1,9 +1,9 @@
 [package]
 name = "ai-quota-monitor"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 publish = false
-description = "Claude 額度監控小視窗"
+description = "AI 額度監控小視窗"
 
 [build-dependencies]
 tauri-build = "2"

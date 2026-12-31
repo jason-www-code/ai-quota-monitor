@@ -10,33 +10,49 @@
 <body>
 <main id="usage" class="view" hidden>
   <header class="bar">
-    <h1>Claude Pro</h1>
+    <h1>AI 額度監控</h1>
     <button type="button" class="icon" id="open_settings" aria-label="設定">
       <svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20"><path d="M2.5 6.5h7M14.5 6.5h3M2.5 13.5h3M10.5 13.5h7"/><circle cx="12" cy="6.5" r="2.3"/><circle cx="8" cy="13.5" r="2.3"/></svg>
     </button>
   </header>
-  <div class="limits">
-    <section class="limit" id="five_hour"></section>
-    <section class="limit" id="seven_day"></section>
+  <div class="scroll" tabindex="-1">
+    <div class="content">
+      <div id="tools"></div>
+      <div id="empty" hidden>
+        <p>沒有已連接的工具</p>
+        <button type="button" class="secondary" id="open_setup">連接工具</button>
+      </div>
+    </div>
   </div>
   <footer id="footer"></footer>
 </main>
 
 <main id="setup" class="view" hidden>
-  <form id="connect_form">
-    <h1>連接 Claude Code</h1>
-    <p>用量數字由 Claude Code 提供。這個工具不需要登入，也不會讀取你的帳號憑證。</p>
-    <fieldset id="place">
-      <legend>Claude Code 裝在哪裡？</legend>
-      <label class="choice"><input type="radio" name="place" value="host">這台電腦（Windows）</label>
-      <label class="choice"><input type="radio" name="place" value="wsl">Windows 裡的 WSL
-        <select id="distro" aria-label="WSL 發行版"></select>
-      </label>
-    </fieldset>
-    <div class="actions">
-      <div class="message" id="setup_message" role="alert"></div>
-      <button type="submit" class="primary" id="connect">連接</button>
-      <p class="hint">會在 Claude Code 的設定加上 status line，你原本的 status line 會保留。</p>
+  <header class="bar back" id="setup_bar">
+    <button type="button" class="icon" id="close_setup" aria-label="返回">
+      <svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20"><path d="M12.5 4 6.5 10l6 6"/></svg>
+    </button>
+  </header>
+  <form id="connect_form" class="scroll">
+    <div class="content">
+      <h1>連接你的工具</h1>
+      <p>用量數字由各家的命令列工具提供。不需要在這裡登入，也不會讀取你的帳號憑證。</p>
+      <fieldset id="which">
+        <legend>要連接哪些？</legend>
+      </fieldset>
+      <fieldset id="place">
+        <legend>這些工具裝在哪裡？</legend>
+        <div class="places">
+          <label class="choice"><input type="radio" name="place" value="host">這台電腦</label>
+          <label class="choice"><input type="radio" name="place" value="wsl">Windows 的 WSL</label>
+        </div>
+        <label class="choice" id="distro_choice">發行版<select id="distro"></select></label>
+      </fieldset>
+      <div class="actions">
+        <button type="submit" class="primary" id="connect">連接</button>
+        <button type="button" class="primary" id="done" hidden>完成</button>
+      </div>
+      <p class="hint">Claude Code 會加上 status line，原本的會保留。</p>
     </div>
   </form>
 </main>
@@ -48,38 +64,66 @@
     </button>
     <h1>設定</h1>
   </header>
-  <div class="options">
-    <label class="choice"><input type="checkbox" id="autostart">開機時自動啟動</label>
-    <fieldset>
-      <legend>通知我<span class="aside" id="blocked" hidden>系統已關閉通知</span></legend>
-      <label class="choice"><input type="checkbox" id="running_out">會在重置前用完時</label>
-      <label class="choice"><input type="checkbox" id="restored">用完的額度恢復時</label>
-    </fieldset>
-    <fieldset>
-      <legend>監控的工具</legend>
-      <label class="choice"><input type="checkbox" id="claude">Claude</label>
-      <label class="choice later"><input type="checkbox" disabled>Codex<span class="aside">之後支援</span></label>
-      <label class="choice later"><input type="checkbox" disabled>Gemini（AGY）<span class="aside">之後支援</span></label>
-    </fieldset>
-    <div class="message" id="settings_message" role="alert"></div>
+  <div class="scroll" tabindex="-1">
+    <div class="content options">
+      <label class="choice"><input type="checkbox" id="autostart">開機時自動啟動</label>
+      <fieldset>
+        <legend>通知我<span class="aside" id="blocked" hidden>系統已關閉通知</span></legend>
+        <label class="choice"><input type="checkbox" id="running_out">會在重置前用完時</label>
+        <label class="choice"><input type="checkbox" id="restored">用完的額度恢復時</label>
+      </fieldset>
+      <fieldset id="watched">
+        <legend>監控的工具</legend>
+      </fieldset>
+      <div class="message" id="settings_message" role="alert"></div>
+    </div>
   </div>
 </main>
 
-<template id="limit">
-  <div class="top">
-    <div>
-      <h2 data-name></h2>
-      <div class="rule" data-rule></div>
+<template id="tool_view">
+  <section class="tool">
+    <h2><span data-title></span><span class="plan" data-plan></span></h2>
+  </section>
+</template>
+
+<template id="limit_view">
+  <section class="limit">
+    <div class="top">
+      <div>
+        <h3 data-name></h3>
+        <div class="rule" data-rule></div>
+      </div>
+      <div class="num" data-num></div>
     </div>
-    <div class="num" data-num></div>
+    <div class="meter" data-meter role="img"><div data-left></div></div>
+    <div>
+      <div class="reset" data-reset></div>
+      <div class="note" data-note></div>
+    </div>
+  </section>
+</template>
+
+<template id="group_view">
+  <section class="group">
+    <h3 data-title></h3>
+  </section>
+</template>
+
+<template id="row_view">
+  <div class="row">
+    <div class="line">
+      <h4 data-name></h4>
+      <span class="brief" data-brief></span>
+      <span class="num" data-num></span>
+    </div>
+    <div class="meter" data-meter role="img"><div data-left></div></div>
   </div>
-  <div class="meter" data-meter role="img">
-    <div class="used" data-used></div>
-    <div class="time" data-time></div>
-  </div>
-  <div>
-    <div class="reset" data-reset></div>
-    <div class="note" data-note></div>
+</template>
+
+<template id="tool_choice">
+  <div class="tool_choice">
+    <label class="choice"><input type="checkbox"><span data-title></span><span class="aside" data-aside></span></label>
+    <div class="message" data-message role="alert"></div>
   </div>
 </template>
 </body>

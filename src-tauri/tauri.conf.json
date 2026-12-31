@@ -2,7 +2,7 @@
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "AI Quota Monitor",
   "mainBinaryName": "ai-quota-monitor",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "dev.aiquotamonitor.tray",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -15,7 +15,7 @@
       {
         "label": "main",
         "title": "AI 額度監控",
-        "width": 340,
+        "width": 360,
         "height": 440,
         "visible": false,
         "decorations": false,
@@ -36,7 +36,7 @@
     "active": true,
     "targets": ["nsis", "dmg"],
     "category": "Utility",
-    "shortDescription": "Claude 額度監控小視窗",
+    "shortDescription": "AI 額度監控小視窗",
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
     "windows": {
       "nsis": { "installMode": "currentUser", "languages": ["TradChinese"] }

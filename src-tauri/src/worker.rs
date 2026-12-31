@@ -1,7 +1,8 @@
-//! 背景執行緒：收取新資料、更新圖示與畫面。
+//! 背景執行緒：收取新資料、向 Codex 與 AGY 查詢、更新圖示與畫面。
 
 use crate::{notifications, tray};
-use quota_core::notify::message;
+use quota_core::tool::Tool;
+use quota_host::query;
 use quota_host::state::Store;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
@@ -14,13 +15,24 @@ pub fn now() -> i64 {
 }
 
 pub fn start(app: AppHandle) {
+    // 查詢可能要等好幾秒，各用一個執行緒，才不會互相拖慢。
+    for tool in [Tool::Codex, Tool::Agy] {
+        let app = app.clone();
+        std::thread::spawn(move || loop {
+            let store = app.state::<Store>();
+            if let Some(place) = store.poll_due(tool, now()) {
+                let result = query::read(tool, &place);
+                store.record(tool, result, now());
+            }
+            std::thread::sleep(EVERY);
+        });
+    }
     std::thread::spawn(move || {
         let mut shown = None;
         loop {
             let store = app.state::<Store>();
             let tick = store.tick(now(), &chrono::Local);
-            for notice in tick.notices {
-                let text = store.read(|s| message(notice, &s.snapshot, now(), &chrono::Local));
+            for text in tick.notices {
                 notifications::send(&app, &text);
             }
             let look = tray::Look::new(&app, tick.view);

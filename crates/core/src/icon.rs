@@ -1,4 +1,4 @@
-//! 畫出系統匣圖示：左條是 5 小時，右條是每週，高度代表已用比例。
+//! 畫出系統匣圖示：左條是 5 小時，右條是每週，高度代表剩下的比例。
 
 use crate::view::{LimitView, Tone};
 
@@ -12,10 +12,10 @@ pub enum Bar {
     Hollow,
 }
 
-impl From<&LimitView> for Bar {
-    fn from(v: &LimitView) -> Self {
-        match (v.tone, v.used_pct) {
-            (Tone::Blue | Tone::Orange, Some(pct)) => Bar::Fill { pct, tone: v.tone },
+impl From<Option<&LimitView>> for Bar {
+    fn from(v: Option<&LimitView>) -> Self {
+        match v.and_then(|v| Some((v.tone, v.left_pct?))) {
+            Some((tone @ (Tone::Green | Tone::Orange | Tone::Red), pct)) => Bar::Fill { pct, tone },
             _ => Bar::Hollow,
         }
     }
@@ -42,10 +42,12 @@ impl Palette {
 
     fn fill(self, tone: Tone) -> Rgb {
         match (self, tone) {
-            (Palette::LightTaskbar, Tone::Blue) => [0x24, 0x57, 0xC5],
+            (Palette::LightTaskbar, Tone::Green) => [0x2E, 0x7D, 0x4F],
             (Palette::LightTaskbar, Tone::Orange) => [0xB8, 0x48, 0x0A],
-            (Palette::DarkTaskbar, Tone::Blue) => [0x7F, 0xA8, 0xFF],
-            (Palette::DarkTaskbar, Tone::Orange) => [0xFF, 0x9A, 0x5C],
+            (Palette::LightTaskbar, Tone::Red) => [0x9F, 0x1D, 0x1D],
+            (Palette::DarkTaskbar, Tone::Green) => [0x7F, 0xD6, 0xA0],
+            (Palette::DarkTaskbar, Tone::Orange) => [0xFF, 0xB0, 0x5C],
+            (Palette::DarkTaskbar, Tone::Red) => [0xFF, 0x8A, 0x8A],
             _ => self.ink(),
         }
     }
@@ -58,6 +60,8 @@ const BAR_WIDTH: f32 = 5.5;
 const BAR_TOP: f32 = 1.0;
 const BAR_HEIGHT: f32 = 14.0;
 const RADIUS: f32 = 1.0;
+/// 剩下再少也畫這麼高，才看得到顏色。
+const LEAST_HEIGHT: f32 = 2.0;
 const OUTLINE: f32 = 1.2;
 const TRACK_ALPHA: f32 = 0.24;
 /// 每個像素每邊取幾個樣本，讓邊緣平滑。
@@ -120,7 +124,7 @@ fn sample(bars: [Bar; 2], palette: Palette, x: f32, y: f32) -> Option<(Rgb, f32)
             (!inside).then(|| (palette.ink(), 1.0))
         }
         Bar::Fill { pct, tone } => {
-            let height = BAR_HEIGHT * pct.min(100) as f32 / 100.0;
+            let height = (BAR_HEIGHT * pct.min(100) as f32 / 100.0).max(LEAST_HEIGHT);
             let radius = RADIUS.min(height / 2.0);
             let filled = in_rounded_rect(x, y - (BAR_HEIGHT - height), BAR_WIDTH, height, radius);
             Some(if filled {
@@ -151,7 +155,7 @@ mod tests {
     fn fill(pct: u8) -> Bar {
         Bar::Fill {
             pct,
-            tone: Tone::Blue,
+            tone: Tone::Green,
         }
     }
 
@@ -174,19 +178,21 @@ mod tests {
     }
 
     #[test]
-    fn taller_when_more_is_used() {
+    fn taller_when_more_is_left() {
         let height = |pct| solid_height(&draw(fill(pct), fill(0), SIZE, Palette::LightTaskbar), 8);
-        assert_eq!(height(0), 0);
         assert_eq!(height(50), 14);
         assert_eq!(height(100), 28);
+        // 用完時留一小截，才看得到紅色，也不會和「沒有資料」搞混。
+        assert_eq!(height(0), 4);
+        assert_eq!(height(5), 4);
     }
 
     #[test]
     fn left_is_five_hour_and_right_is_week() {
         let buf = draw(fill(100), fill(0), SIZE, Palette::LightTaskbar);
         assert_eq!(solid_height(&buf, 8), 28);
-        assert_eq!(solid_height(&buf, 23), 0);
-        // 沒用到的部分仍看得到底色，才知道還剩多少。
+        assert_eq!(solid_height(&buf, 23), 4);
+        // 用掉的部分仍看得到底色，才知道占多少。
         assert!(pixel(&buf, 23, 16)[3] > 0);
     }
 
@@ -210,15 +216,21 @@ mod tests {
             pct: 100,
             tone: Tone::Orange,
         };
+        let red = Bar::Fill {
+            pct: 100,
+            tone: Tone::Red,
+        };
         let buf = draw(orange, fill(100), SIZE, Palette::LightTaskbar);
         assert_eq!(pixel(&buf, 8, 16), [0xB8, 0x48, 0x0A, 255]);
-        assert_eq!(pixel(&buf, 23, 16), [0x24, 0x57, 0xC5, 255]);
+        assert_eq!(pixel(&buf, 23, 16), [0x2E, 0x7D, 0x4F, 255]);
+        let buf = draw(red, red, SIZE, Palette::LightTaskbar);
+        assert_eq!(pixel(&buf, 8, 16), [0x9F, 0x1D, 0x1D, 255]);
     }
 
     #[test]
     fn dark_taskbar_uses_lighter_colours() {
         let luma = |p: [u8; 4]| p[0] as u32 * 2 + p[1] as u32 * 5 + p[2] as u32;
-        for tone in [Tone::Blue, Tone::Orange] {
+        for tone in [Tone::Green, Tone::Orange, Tone::Red] {
             let bar = Bar::Fill { pct: 100, tone };
             let light = pixel(&draw(bar, bar, SIZE, Palette::LightTaskbar), 8, 16);
             let dark = pixel(&draw(bar, bar, SIZE, Palette::DarkTaskbar), 8, 16);
@@ -246,37 +258,24 @@ mod tests {
 
     #[test]
     fn bar_follows_the_view() {
-        use crate::usage::{Reading, Snapshot};
-        let r = |resets_at, seen_at| {
-            Some(Reading {
-                used: 38.0,
-                resets_at,
-                seen_at,
-                session_id: "a".into(),
-            })
+        let view = |tone, left_pct| crate::view::LimitView {
+            name: String::new(),
+            rule: String::new(),
+            num: String::new(),
+            left_pct,
+            time_left_pct: None,
+            reset: String::new(),
+            brief: String::new(),
+            note: String::new(),
+            tone,
+            warn: false,
         };
-        let now = 1_798_698_000;
-        let bars = |five_hour| {
-            let v = crate::view::panel(
-                &Snapshot {
-                    five_hour,
-                    seven_day: None,
-                },
-                now,
-                &chrono::Utc,
-            );
-            (Bar::from(&v.five_hour), Bar::from(&v.seven_day))
-        };
-        let (five, week) = bars(r(now + 7_800, now));
-        assert_eq!(
-            five,
-            Bar::Fill {
-                pct: 38,
-                tone: Tone::Blue
-            }
-        );
-        assert_eq!(week, Bar::Hollow);
-        assert_eq!(bars(r(now + 7_800, now - 1_801)).0, Bar::Hollow); // 過時
-        assert_eq!(bars(r(now - 60, now - 120)).0, Bar::Hollow); // 已重置
+        let bar = |tone, left| Bar::from(Some(&view(tone, left)));
+        assert_eq!(bar(Tone::Green, Some(62)), fill(62));
+        let tone = Tone::Red;
+        assert_eq!(bar(tone, Some(0)), Bar::Fill { pct: 0, tone });
+        assert_eq!(bar(Tone::Grey, Some(62)), Bar::Hollow); // 過時
+        assert_eq!(bar(Tone::Empty, None), Bar::Hollow); // 已重置或沒有資料
+        assert_eq!(Bar::from(None), Bar::Hollow); // 沒有連接
     }
 }

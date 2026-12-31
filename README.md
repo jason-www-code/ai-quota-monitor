@@ -1,11 +1,9 @@
 # AI 額度監控
 
-常駐在工作列的小視窗，顯示 Claude Pro 每 5 小時與每週的額度用了多少、何時重置，以及照目前速度會不會提早用完。
+常駐在工作列的小視窗，顯示 Claude Pro、Codex 與 Gemini（AGY）每 5 小時與每週的額度剩下多少、何時重置，以及照目前速度會不會提早用完。只顯示連接成功的工具。
 
 - **Windows**：圖示在右下角的系統匣。
 - **Mac**：圖示在上方的選單列。**Mac 版未實機測試**，只確認過自動測試與打包成功。
-
-第一版只支援 Claude，Codex 與 Gemini（AGY）之後才會加入。
 
 ## 安裝
 
@@ -24,27 +22,36 @@
 
 ## 第一次使用
 
-1. 打開程式，選擇 Claude Code 裝在哪裡，按「連接」。
-2. 在 Claude Code 送出一則訊息，幾秒內就會出現數字。
-3. Windows 可能把圖示收在「^」裡。想一直看到它，把圖示從「^」拖到工作列上。
+1. 打開程式，勾選要連接的工具，選擇它們裝在哪裡，按「連接」。
+2. 程式會逐一驗證。驗證沒過會顯示「連接失敗」和原因，修正後可以再試一次。
+3. 按「完成」。小視窗只會顯示連接成功的工具；一個都沒有時是空白的。
+4. Claude 要在 Claude Code 送出一則訊息後才會出現數字，其他工具馬上就有。
+5. Windows 可能把圖示收在「^」裡。想一直看到它，把圖示從「^」拖到工作列上。
+
+之後要增減工具，在右上角的設定裡勾選或取消。
 
 ## 怎麼看
 
-- 圖示的左條是 5 小時，右條是每週，越高代表用得越多。空心代表沒有可用的最新數字。
-- 小視窗裡，橫條是已用的比例，黑色直線是這一輪的時間過了多久。橫條超過直線，代表用得比時間快。
+- 數字和長條都是**剩下**的比例。剩超過 50% 是綠色，20–50% 是橘色，不到 20% 是紅色，灰色代表數字已經過時。
+- 圖示的左條是 5 小時，右條是每週，顯示第一個已連接的工具（順序是 Claude、Codex、Gemini）。空心代表沒有可用的最新數字。
 - 左鍵開關小視窗，右鍵有「開啟」與「結束」。點視窗外面或按 Esc 會收起視窗。
 
 ## 數字從哪裡來
 
-Claude Code 會把額度交給它的 status line。連接時，本程式在 Claude Code 的設定加上一個小腳本，把這份資料寫到本程式的資料夾；如果你原本就有 status line，腳本會照常執行它。
+| 工具 | 來源 | 更新時機 |
+|---|---|---|
+| Claude | Claude Code 交給 status line 的資料 | Claude Code 每次回應 |
+| Codex | `codex app-server` 的 `account/rateLimits/read` | 每 5 分鐘，以及打開小視窗時 |
+| Gemini（AGY） | `agy usage --json` | 每 5 分鐘，以及打開小視窗時 |
 
-- 只有 Claude Code 有回應時，數字才會更新。只用網頁版 claude.ai 時不會更新，超過 30 分鐘就會標示為過時。
-- 專案如果有自己的 `statusLine` 設定，在那個專案裡就收不到資料。
-- 不需要登入，不讀取帳號憑證，程式也不會把資料傳到網路上。電腦裡只保存額度的百分比、時間與對話代號。
+- **Claude**：連接時，本程式在 Claude Code 的設定加上一個小腳本，把這份資料寫到本程式的資料夾；如果你原本就有 status line，腳本會照常執行它。只用網頁版 claude.ai 時不會更新，超過 30 分鐘就會標示為過時。專案如果有自己的 `statusLine` 設定，在那個專案裡就收不到資料。
+- **Codex 與 Gemini**：要先安裝並登入各自的命令列工具。查詢額度不會呼叫模型，也不會更動它們的設定。需要重新登入時會停止自動查詢，重新連接後恢復。
+- AGY 沒有公開說明輸出格式，本程式依實際輸出解析。格式改變時會顯示錯誤，不會顯示猜測的數字。
+- 本程式不讀取帳號憑證，自己也不連線到網路；Codex 與 Gemini 的命令列工具會向各自的伺服器查詢。電腦裡只保存額度的百分比、時間、方案名稱與對話代號。
 
 ## 取消連接與移除
 
-在設定取消勾選「Claude」，會還原你原本的 status line。**移除程式之前請先取消連接**，否則 Claude Code 的設定裡會留下那個腳本。
+在設定取消勾選「Claude」，會還原你原本的 status line。**移除程式之前請先取消連接 Claude**，否則 Claude Code 的設定裡會留下那個腳本。
 
 每次修改前，原本的設定都會備份在 `~/.claude/settings.json.backup-日期時間`。
 
@@ -52,7 +59,7 @@ Claude Code 會把額度交給它的 status line。連接時，本程式在 Clau
 
 ```
 crates/core    解析、合併、狀態判斷、文字、圖示（純函式）
-crates/host    收件檔、保存狀態、連接 Claude Code
+crates/host    收件檔、保存狀態、連接 Claude Code、查詢 Codex 與 AGY
 src-tauri      系統匣、小視窗、通知、自動啟動
 ui             畫面
 bridge         status line 腳本
@@ -70,5 +77,8 @@ npm ci && npm run tauri dev              # 執行（需要 Windows 或 Mac）
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\bridge.test.ps1
 cargo test -p quota-host -- --ignored    # 會呼叫真正的 WSL，只使用暫存資料夾
 ```
+
+- 需要真正 Codex CLI 的測試平常會略過，要用的環境變數寫在 `crates/host/src/query.rs`。
+- 設定環境變數 `AI_QUOTA_MONITOR_DATA` 可以改用別的資料夾，不影響平常使用的資料。
 
 推送 `v*` 或 `build-*` 標籤時，GitHub Actions 會打包安裝檔。設計規格在 `docs/superpowers/specs/`。

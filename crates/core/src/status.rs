@@ -11,8 +11,12 @@ pub enum Status {
     Reset,
     Spent,
     Stale,
+    /// 沒有重置時間：這一輪還沒開始計時。
+    NotStarted,
     JustStarted,
-    Fast { runs_out_at: i64 },
+    Fast {
+        runs_out_at: i64,
+    },
     Fine,
 }
 
@@ -25,7 +29,8 @@ pub(crate) fn elapsed_secs(kind: WindowKind, r: &Reading) -> i64 {
 /// 由上往下判斷，符合第一個就採用。
 pub fn status(kind: WindowKind, r: Option<&Reading>, now: i64) -> Status {
     let Some(r) = r else { return Status::NoData };
-    if now >= r.resets_at {
+    let has_reset_time = r.resets_at > 0;
+    if has_reset_time && now >= r.resets_at {
         return Status::Reset;
     }
     if r.used >= 100.0 {
@@ -33,6 +38,9 @@ pub fn status(kind: WindowKind, r: Option<&Reading>, now: i64) -> Status {
     }
     if now - r.seen_at > STALE_SECS {
         return Status::Stale;
+    }
+    if !has_reset_time {
+        return Status::NotStarted;
     }
     let elapsed = elapsed_secs(kind, r);
     if elapsed * 20 < kind.length_secs() {
@@ -68,6 +76,22 @@ mod tests {
             resets_at: seen_at - elapsed + 18_000,
             session_id: "a".into(),
         }
+    }
+
+    #[test]
+    fn without_a_reset_time() {
+        let r = |used, age| Reading {
+            used,
+            resets_at: 0,
+            seen_at: NOW - age,
+            session_id: String::new(),
+        };
+        assert_eq!(status(FiveHour, Some(&r(0.0, 0)), NOW), Status::NotStarted);
+        assert_eq!(status(FiveHour, Some(&r(100.0, 0)), NOW), Status::Spent);
+        assert_eq!(
+            status(FiveHour, Some(&r(0.0, 31 * MIN)), NOW),
+            Status::Stale
+        );
     }
 
     #[test]

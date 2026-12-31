@@ -1,6 +1,7 @@
 //! 決定什麼時候該跳通知。
 
 use crate::status::{status, Status};
+use crate::tool::Pool;
 use crate::usage::{same_round, Snapshot, WindowKind};
 use crate::view::{limit_name, Clock};
 use chrono::TimeZone;
@@ -60,9 +61,12 @@ pub fn due_notices(s: &Snapshot, st: &mut NotifyState, p: Prefs, now: i64) -> Ve
             WindowKind::SevenDay => &mut st.seven_day,
         };
 
-        // 時間到了，或官方提前重置、已經收到新一輪的數字。
-        let is_back =
-            |spent: i64| now >= spent || (r.resets_at > spent && !same_round(r.resets_at, spent));
+        // 時間到了，或官方提前重置、已經收到新一輪的數字。0 是沒有重置時間。
+        let is_back = |spent: i64| {
+            let time_is_up = spent > 0 && now >= spent;
+            let new_round = r.resets_at > spent && !same_round(r.resets_at, spent);
+            time_is_up || (r.used < 100.0 && (new_round || r.resets_at == 0))
+        };
         if rounds.spent.is_some_and(is_back) {
             rounds.spent = None;
             let still_blocked = kind == WindowKind::FiveHour && week_spent;
@@ -89,17 +93,24 @@ pub fn due_notices(s: &Snapshot, st: &mut NotifyState, p: Prefs, now: i64) -> Ve
 }
 
 /// 通知的內文。
-pub fn message<Tz: TimeZone>(notice: Notice, s: &Snapshot, now: i64, tz: &Tz) -> String {
+pub fn message<Tz: TimeZone>(
+    pool: Pool,
+    notice: Notice,
+    s: &Snapshot,
+    now: i64,
+    tz: &Tz,
+) -> String {
     let clock = Clock { now, tz };
+    let pool = pool.label();
     match notice {
-        Notice::Restored { kind } => format!("{}額度已恢復", limit_name(kind)),
+        Notice::Restored { kind } => format!("{pool} {}額度已恢復", limit_name(kind)),
         Notice::RunningOut { kind, runs_out_at } => {
             let runs_out = clock.nearest_minute(runs_out_at);
             let reset = s
                 .get(kind)
                 .map(|r| format!("，{} 才重置", clock.when(r.resets_at)));
             format!(
-                "{}額度約 {runs_out} 會用完{}",
+                "{pool} {}額度約 {runs_out} 會用完{}",
                 limit_name(kind),
                 reset.unwrap_or_default()
             )
@@ -283,29 +294,70 @@ mod tests {
     }
 
     #[test]
+    fn unused_limits_are_silent_but_an_early_reset_is_not() {
+        let mut st = NotifyState::default();
+        assert_eq!(due_notices(&five(0.0, 0, NOW), &mut st, ON, NOW), []);
+        due_notices(&five(100.0, RESET, NOW), &mut st, ON, NOW);
+        // 用完的額度變成「還沒開始計時」，就是已經恢復了。
+        let fresh = five(0.0, 0, NOW + MIN);
+        assert_eq!(
+            due_notices(&fresh, &mut st, ON, NOW + MIN),
+            [Notice::Restored { kind: FiveHour }]
+        );
+        assert_eq!(due_notices(&fresh, &mut st, ON, RESET), []);
+    }
+
+    #[test]
+    fn spent_without_a_reset_time_is_restored_once() {
+        let mut st = NotifyState::default();
+        let spent = five(100.0, 0, NOW);
+        assert_eq!(due_notices(&spent, &mut st, ON, NOW), []);
+        assert_eq!(due_notices(&spent, &mut st, ON, NOW + MIN), []);
+        let back = five(3.0, RESET, NOW + 2 * MIN);
+        assert_eq!(
+            due_notices(&back, &mut st, ON, NOW + 2 * MIN),
+            [Notice::Restored { kind: FiveHour }]
+        );
+        assert_eq!(due_notices(&back, &mut st, ON, NOW + 3 * MIN), []);
+    }
+
+    #[test]
     fn message_wording() {
         let tz = chrono::FixedOffset::east_opt(8 * 3_600).unwrap();
         let s = with_week(five(84.0, RESET, NOW), 80.0, NOW + 90 * HOUR + 40 * MIN);
-        let text = |notice| message(notice, &s, NOW, &tz);
+        let text = |notice| message(Pool::Claude, notice, &s, NOW, &tz);
         assert_eq!(
             text(Notice::RunningOut {
                 kind: FiveHour,
                 runs_out_at: NOW + 2_194
             }),
-            "每 5 小時額度約 14:57 會用完，16:08 才重置"
+            "Claude 每 5 小時額度約 14:57 會用完，16:08 才重置"
         );
         assert_eq!(
             text(Notice::RunningOut {
                 kind: SevenDay,
                 runs_out_at: NOW + 24 * HOUR
             }),
-            "每週額度約 1/1（五）14:20 會用完，1/4（一）09:00 才重置"
+            "Claude 每週額度約 1/1（五）14:20 會用完，1/4（一）09:00 才重置"
         );
         assert_eq!(
             text(Notice::Restored { kind: FiveHour }),
-            "每 5 小時額度已恢復"
+            "Claude 每 5 小時額度已恢復"
         );
-        assert_eq!(text(Notice::Restored { kind: SevenDay }), "每週額度已恢復");
+        assert_eq!(
+            text(Notice::Restored { kind: SevenDay }),
+            "Claude 每週額度已恢復"
+        );
+        assert_eq!(
+            message(
+                Pool::AgyOther,
+                Notice::Restored { kind: SevenDay },
+                &s,
+                NOW,
+                &tz
+            ),
+            "AGY 的 Claude / GPT 每週額度已恢復"
+        );
     }
 
     #[test]

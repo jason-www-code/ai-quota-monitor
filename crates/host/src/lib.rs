@@ -2,4 +2,5 @@
 
 pub mod connect;
 pub mod inbox;
+pub mod query;
 pub mod state;

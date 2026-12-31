@@ -1,6 +1,6 @@
 [package]
 name = "quota-core"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 publish = false
 description = "AI 額度監控的核心：解析、合併、狀態判斷。不依賴 Tauri。"

@@ -28,8 +28,10 @@ impl WindowKind {
 pub struct Reading {
     /// 已用百分比，0 到 100。
     pub used: f64,
+    /// 0 表示沒有重置時間，通常是這一輪還沒開始計時。只有 Codex 與 AGY 會這樣。
     pub resets_at: i64,
     pub seen_at: i64,
+    /// 哪一個 Claude Code 對話。Codex 與 AGY 直接向帳號查詢，所以是空的。
     pub session_id: String,
 }
 
