@@ -74,20 +74,36 @@ pub fn panel<Tz: TimeZone>(s: &Snapshot, now: i64, tz: &Tz) -> PanelView {
         Some(t) => format!("{} 由 Claude Code 更新", clock.when(t)),
     };
 
-    let short = |v: &LimitView, r: Option<&Reading>, st| match (st, r) {
-        (Status::Stale, Some(r)) => format!("{}（{} 的數字）", v.num, clock.when(r.seen_at)),
-        _ => v.num.clone(),
-    };
-    let tooltip = format!(
-        "5 小時 {}，每週 {}",
-        short(&five_hour, s.five_hour.as_ref(), five_status),
-        short(&seven_day, s.seven_day.as_ref(), week_status),
-    );
-
     let back_at = |r: &Option<Reading>| {
         r.as_ref()
             .map(|r| format!("{} 恢復", clock.when(r.resets_at)))
     };
+    let tooltip = match (week_status, five_status) {
+        (Status::Spent, _) => back_at(&s.seven_day).map(|t| format!("每週已用完，{t}")),
+        (_, Status::Spent) => back_at(&s.five_hour).map(|t| format!("5 小時已用完，{t}")),
+        (_, Status::Fast { runs_out_at }) if runs_out_at > now => Some(format!(
+            "5 小時 {}，約 {} 用完",
+            five_hour.num,
+            clock.nearest_minute(runs_out_at)
+        )),
+        (Status::Fast { runs_out_at }, _) if runs_out_at > now => Some(format!(
+            "每週 {}，約 {} 用完",
+            seven_day.num,
+            clock.nearest_minute(runs_out_at)
+        )),
+        _ => None,
+    }
+    .unwrap_or_else(|| {
+        let short = |v: &LimitView, r: Option<&Reading>, st| match (st, r) {
+            (Status::Stale, Some(r)) => format!("{}（{} 的數字）", v.num, clock.when(r.seen_at)),
+            _ => v.num.clone(),
+        };
+        format!(
+            "5 小時 {}，每週 {}",
+            short(&five_hour, s.five_hour.as_ref(), five_status),
+            short(&seven_day, s.seven_day.as_ref(), week_status),
+        )
+    });
     let menu_title = match (week_status, five_status) {
         (Status::Spent, _) => back_at(&s.seven_day),
         (_, Status::Spent) => back_at(&s.five_hour),
@@ -162,7 +178,7 @@ fn limit<Tz: TimeZone>(
             Tone::Orange,
             format!(
                 "時間才過 {time}%，約 {} 就會用完",
-                clock.when(runs_out_at + 30)
+                clock.nearest_minute(runs_out_at)
             ),
         ),
         Status::Fine | Status::NoData | Status::Reset => {
@@ -193,6 +209,10 @@ impl<Tz: TimeZone> Clock<'_, Tz> {
         DateTime::from_timestamp(t, 0)
             .unwrap_or_default()
             .with_timezone(self.tz)
+    }
+
+    fn nearest_minute(&self, t: i64) -> String {
+        self.when(t + 30)
     }
 
     /// 今天只寫時間，其他日子加上日期：「16:30」、「1/4（一）09:00」。
@@ -301,6 +321,7 @@ mod tests {
         assert_eq!(v.five_hour.note, "時間才過 64%，約 14:57 就會用完");
         assert_eq!(v.five_hour.tone, Tone::Orange);
         assert_eq!(v.menu_title, "84%");
+        assert_eq!(v.tooltip, "5 小時 84%，約 14:57 用完");
     }
 
     #[test]
@@ -318,6 +339,7 @@ mod tests {
         assert_eq!(v.five_hour.note, "已用完，恢復前無法使用");
         assert_eq!(v.five_hour.tone, Tone::Orange);
         assert_eq!(v.menu_title, "16:08 恢復");
+        assert_eq!(v.tooltip, "5 小時已用完，16:08 恢復");
     }
 
     #[test]
@@ -404,6 +426,14 @@ mod tests {
         assert_eq!(v.seven_day.reset, "1/4（一）09:00 恢復，還有 3 天 18 小時");
         // 每週用完時，5 小時的數字沒有意義，選單列改為每週的恢復時間。
         assert_eq!(v.menu_title, "1/4（一）09:00 恢復");
+        assert_eq!(v.tooltip, "每週已用完，1/4（一）09:00 恢復");
+    }
+
+    #[test]
+    fn tooltip_warns_about_a_fast_week() {
+        // 每週過了 46%、用了 80%：77.33 ÷ 0.8 ＝ 96.67 小時，也就是 19 小時 20 分後用完。
+        let v = show(at(38.0, NOW + 130 * MIN, NOW), at(80.0, WEEK_RESET, NOW));
+        assert_eq!(v.tooltip, "每週 80%，約 1/1（五）09:40 用完");
     }
 
     #[test]

@@ -88,17 +88,20 @@ pub fn parse_statusline(json: &str, seen_at: i64) -> Result<Snapshot, ParseError
     })
 }
 
+pub(crate) fn same_round(a: i64, b: i64) -> bool {
+    (a - b).abs() <= SAME_ROUND_SECS
+}
+
 /// 閒置的對話可能送來較舊的數字，所以不能直接採用最後收到的。
 pub fn merge(old: Option<Reading>, new: Option<Reading>) -> Option<Reading> {
     let (old, new) = match (old, new) {
         (Some(old), Some(new)) => (old, new),
         (old, new) => return new.or(old),
     };
-    let later = new.resets_at - old.resets_at;
-    let take_new = if later.abs() <= SAME_ROUND_SECS {
+    let take_new = if same_round(old.resets_at, new.resets_at) {
         new.session_id == old.session_id || new.used >= old.used
     } else {
-        later > 0
+        new.resets_at > old.resets_at
     };
     Some(if take_new { new } else { old })
 }
