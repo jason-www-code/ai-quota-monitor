@@ -2,5 +2,7 @@
 
 pub mod connect;
 pub mod inbox;
+#[cfg_attr(not(windows), allow(dead_code))] // 只有 wsl.exe 需要
+mod process;
 pub mod query;
 pub mod state;

@@ -13,6 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 最多等這麼久。WSL 沒有啟動時，光是開機就要好幾秒。
 const LIMIT: Duration = Duration::from_secs(40);
+/// 最多收下這麼多輸出，正常的回應遠小於這個大小。
+const MOST_BYTES: u64 = 1 << 20;
 
 /// 讀取 Codex 或 AGY 的額度。Claude 是由 status line 主動送來的，不能查詢。
 pub fn read(tool: Tool, place: &Place) -> Result<Account, ReadError> {
@@ -25,14 +27,9 @@ pub fn read(tool: Tool, place: &Place) -> Result<Account, ReadError> {
 
 /// 所選的位置能不能執行 Claude Code。
 pub fn has_claude(place: &Place) -> bool {
-    let run = |command| {
-        let mut session = Session::start(command, false, LIMIT)?;
-        while session.next_line()?.is_some() {}
-        session.finish()
-    };
     tool_command(place, "claude", &["--version"])
-        .and_then(run)
-        .is_ok_and(|end| end.status.is_some_and(|s| s.success()))
+        .and_then(|command| run(command, LIMIT))
+        .is_ok_and(|end| end.succeeded())
 }
 
 fn read_codex(command: Command, limit: Duration) -> Result<Account, ReadError> {
@@ -53,18 +50,21 @@ fn read_codex(command: Command, limit: Duration) -> Result<Account, ReadError> {
 }
 
 fn read_agy(command: Command, limit: Duration) -> Result<Account, ReadError> {
-    let mut session = Session::start(command, false, limit)?;
-    let mut output = String::new();
-    while let Some(line) = session.next_line()? {
-        output.push_str(&line);
-    }
-    let end = session.finish()?;
-    match agy::parse(&output, now()) {
-        Err(ReadError::BadFormat) if !end.status.is_some_and(|s| s.success()) => {
-            Err(end.error(&output))
-        }
+    let end = run(command, limit)?;
+    match agy::parse(&end.stdout, now()) {
+        Err(ReadError::BadFormat) if !end.succeeded() => Err(end.error()),
         result => result,
     }
+}
+
+/// 執行到結束或時間到，收下它印出的全部文字。
+fn run(command: Command, limit: Duration) -> Result<End, ReadError> {
+    let mut session = Session::start(command, false, limit)?;
+    let mut stdout = String::new();
+    while let Ok(Some(line)) = session.next_line() {
+        stdout.push_str(&line);
+    }
+    Ok(session.finish(&stdout))
 }
 
 fn now() -> i64 {
@@ -93,11 +93,21 @@ fn tool_command(place: &Place, name: &str, args: &[&str]) -> Result<Command, Rea
     ))
 }
 
-/// 用使用者的登入 shell 執行一行指令，才找得到裝在 nvm 等位置的工具。
+/// 執行一行 sh 指令，環境變數和使用者的登入 shell 相同，才找得到裝在 nvm 等位置的工具。
+///
+/// 登入 shell 只用來取得環境變數，不直接執行工具：啟動檔可能會讀 stdin、印出文字，或關掉
+/// 其他檔案編號。它也可能是 fish 等語法不同的 shell，所以只讓它做最簡單的事。
+/// `sed` 讀到結尾記號就停，啟動檔留下的背景程式占著輸出也沒關係。
 /// `BROWSER` 讓 AGY 在需要登入時不會自己打開瀏覽器。
 fn shell(place: &Place, line: &str) -> Command {
-    const SCRIPT: &str =
-        r#"export BROWSER=true NO_COLOR=1 TERM=dumb; exec "${SHELL:-/bin/sh}" -lic "$1""#;
+    const SCRIPT: &str = r#"
+        export TERM=dumb
+        vars=$("${SHELL:-/bin/sh}" -lic 'exec sh -c "echo; echo @aiqm-begin@; export -p; echo @aiqm-end@"' \
+            </dev/null 2>/dev/null | LC_ALL=C sed '/^@aiqm-end@$/q')
+        vars=${vars##*@aiqm-begin@}
+        eval "${vars%@aiqm-end@*}"
+        export BROWSER=true NO_COLOR=1
+        eval "$1""#;
     let mut command = match place {
         Place::Host => Command::new("sh"),
         Place::Wsl { distro } => {
@@ -141,18 +151,29 @@ struct Session {
 }
 
 struct End {
+    /// 時間到了還沒結束時是 `None`。
     status: Option<ExitStatus>,
+    stdout: String,
     stderr: String,
 }
 
 impl End {
-    /// 程式沒有給出可用的內容就結束了，說明原因。
-    fn error(&self, stdout: &str) -> ReadError {
+    fn succeeded(&self) -> bool {
+        self.status.is_some_and(|s| s.success())
+    }
+
+    /// 程式沒有給出可用的內容，說明原因。
+    fn error(&self) -> ReadError {
+        let said = ReadError::explain(&format!("{}\n{}", self.stdout, self.stderr));
+        // 124 與 137 是 `timeout` 中止了它。
+        let timed_out = self
+            .status
+            .is_none_or(|s| matches!(s.code(), Some(124 | 137)));
         match self.status.and_then(|s| s.code()) {
             Some(127) => ReadError::NotInstalled,
-            Some(124) => ReadError::Timeout,
-            _ if self.stderr.trim().is_empty() => ReadError::explain(stdout),
-            _ => ReadError::explain(&self.stderr),
+            // 印出登入提示後一直等，也是還沒登入。
+            _ if timed_out && said != ReadError::SignedOut => ReadError::Timeout,
+            _ => said,
         }
     }
 }
@@ -173,7 +194,8 @@ impl Session {
             })?;
 
         let (sender, lines) = mpsc::channel();
-        let mut stdout = BufReader::new(child.stdout.take().expect("已指定 piped"));
+        let stdout = child.stdout.take().expect("已指定 piped");
+        let mut stdout = BufReader::new(stdout.take(MOST_BYTES));
         thread::spawn(move || {
             let mut line = Vec::new();
             while stdout.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
@@ -186,7 +208,7 @@ impl Session {
         });
 
         let errors = Arc::new(Mutex::new(Vec::new()));
-        let mut stderr = child.stderr.take().expect("已指定 piped");
+        let mut stderr = child.stderr.take().expect("已指定 piped").take(MOST_BYTES);
         let errors_done = thread::spawn({
             let errors = errors.clone();
             move || {
@@ -217,6 +239,9 @@ impl Session {
     fn next_line(&mut self) -> Result<Option<String>, ReadError> {
         let mut ended = false;
         loop {
+            if !ended && Instant::now() >= self.deadline {
+                return Err(ReadError::Timeout);
+            }
             match self.lines.recv_timeout(Duration::from_millis(200)) {
                 Ok(line) => return Ok(Some(line)),
                 Err(RecvTimeoutError::Disconnected) => return Ok(None),
@@ -225,9 +250,6 @@ impl Session {
                 Err(RecvTimeoutError::Timeout) => {}
             }
             ended = matches!(self.child.try_wait(), Ok(Some(_)));
-            if !ended && Instant::now() >= self.deadline {
-                return Err(ReadError::Timeout);
-            }
         }
     }
 
@@ -239,29 +261,29 @@ impl Session {
                 _ => {}
             }
         }
-        Err(self.finish()?.error(""))
+        Err(self.finish("").error())
     }
 
-    /// 等程式結束。
-    fn finish(&mut self) -> Result<End, ReadError> {
+    /// 等程式結束，最多等到時間到。`stdout` 是已經收到的輸出。
+    fn finish(&mut self, stdout: &str) -> End {
         self.child.stdin = None;
-        while self.child.try_wait().ok().flatten().is_none() {
-            if Instant::now() >= self.deadline {
-                return Err(ReadError::Timeout);
-            }
+        let mut status = None;
+        while status.is_none() && Instant::now() < self.deadline {
             thread::sleep(Duration::from_millis(20));
+            status = self.child.try_wait().ok().flatten();
         }
         for _ in 0..25 {
-            if self.errors_done.is_finished() {
+            if status.is_none() || self.errors_done.is_finished() {
                 break;
             }
             thread::sleep(Duration::from_millis(20));
         }
         let errors = self.errors.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(End {
-            status: self.child.try_wait().ok().flatten(),
+        End {
+            status,
+            stdout: stdout.into(),
             stderr: String::from_utf8_lossy(&errors).into_owned(),
-        })
+        }
     }
 }
 
@@ -353,6 +375,45 @@ mod tests {
             assert_eq!(read_agy(c, SOON), Err(ReadError::SignedOut));
         }
 
+        /// 互動式的 bash 沒有終端機時，一定會在 stderr 抱怨。
+        const NOISE: &str = "echo 'bash: cannot set terminal process group (-1)' >&2;";
+
+        #[test]
+        fn sign_in_prompt_is_recognised_wherever_it_appears() {
+            let error = |body: &str, limit| read_agy(script(body), limit).unwrap_err();
+            assert_eq!(
+                error(&format!("{NOISE} echo 'Please sign in'; exit 1"), SOON),
+                ReadError::SignedOut
+            );
+            assert_eq!(
+                error(&format!("{NOISE} echo 'the reason'; exit 1"), SOON),
+                ReadError::Failed("the reason".into())
+            );
+            // 印出登入提示後一直等。
+            let short = Duration::from_millis(600);
+            assert_eq!(
+                error("echo 'Please sign in: https://x'; exec sleep 30", short),
+                ReadError::SignedOut
+            );
+            assert_eq!(
+                error("echo 'Please sign in' >&2; exec sleep 30", short),
+                ReadError::SignedOut
+            );
+            assert_eq!(
+                error("echo 'Sign in'; exit 124", SOON),
+                ReadError::SignedOut
+            );
+        }
+
+        #[test]
+        fn endless_output_stops_on_time() {
+            let started = Instant::now();
+            let c = script("while :; do echo x; sleep 0.05; done");
+            let limit = Duration::from_millis(500);
+            assert_eq!(read_agy(c, limit), Err(ReadError::Timeout));
+            assert!(started.elapsed() < Duration::from_secs(10));
+        }
+
         #[test]
         fn exit_codes_and_messages() {
             let failed = |body: &str| read_agy(script(body), SOON).unwrap_err();
@@ -425,6 +486,31 @@ mod tests {
             assert_eq!(
                 read_agy(command("no-such-tool"), SOON),
                 Err(ReadError::NotInstalled)
+            );
+        }
+
+        #[test]
+        fn startup_files_cannot_interfere() {
+            let home = tempfile::tempdir().unwrap();
+            // 吃掉 stdin、印出看起來像登入提示的歡迎訊息，還留下占著輸出的背景程式。
+            fs::write(
+                home.path().join(".profile"),
+                "X=$(cat)\necho 'Users logged in: 1, see .hushlogin'\necho 'Please sign in' >&2\nsleep 8 &\n",
+            )
+            .unwrap();
+            let through_shell = |line: &str| {
+                let mut c = shell(&Place::Host, line);
+                c.env("HOME", home.path()).env("SHELL", "/bin/sh");
+                c
+            };
+            assert_eq!(
+                read_agy(through_shell("echo 'the reason'; exit 3"), SOON),
+                Err(ReadError::Failed("the reason".into()))
+            );
+            let body = r#"read -r a; echo '{"id":1,"result":{}}'; read -r a; read -r a; echo '{"id":2,"error":{"message":"got it"}}'"#;
+            assert_eq!(
+                read_codex(through_shell(body), Duration::from_secs(5)),
+                Err(ReadError::Failed("got it".into()))
             );
         }
 

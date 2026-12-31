@@ -56,6 +56,8 @@ pub fn due_notices(s: &Snapshot, st: &mut NotifyState, p: Prefs, now: i64) -> Ve
     let mut due = Vec::new();
     for kind in WindowKind::ALL {
         let Some(r) = s.get(kind) else { continue };
+        // 每週用完時，5 小時的額度剩多少都不能用。
+        let blocked = kind == WindowKind::FiveHour && week_spent;
         let rounds = match kind {
             WindowKind::FiveHour => &mut st.five_hour,
             WindowKind::SevenDay => &mut st.seven_day,
@@ -69,8 +71,7 @@ pub fn due_notices(s: &Snapshot, st: &mut NotifyState, p: Prefs, now: i64) -> Ve
         };
         if rounds.spent.is_some_and(is_back) {
             rounds.spent = None;
-            let still_blocked = kind == WindowKind::FiveHour && week_spent;
-            if p.restored && !still_blocked {
+            if p.restored && !blocked {
                 due.push(Notice::Restored { kind });
             }
         }
@@ -79,6 +80,7 @@ pub fn due_notices(s: &Snapshot, st: &mut NotifyState, p: Prefs, now: i64) -> Ve
             Status::Spent => rounds.spent = Some(r.resets_at),
             Status::Fast { runs_out_at }
                 if p.running_out
+                    && !blocked
                     && r.used >= WARN_FROM_PERCENT
                     && runs_out_at > now
                     && !rounds.warned.is_some_and(|w| same_round(w, r.resets_at)) =>
@@ -252,6 +254,12 @@ mod tests {
             due_notices(&s, &mut st, ON, week_reset),
             [Notice::Restored { kind: SevenDay }]
         );
+    }
+
+    #[test]
+    fn no_five_hour_warning_while_week_spent() {
+        let s = with_week(five(84.0, RESET, NOW), 100.0, NOW + 48 * HOUR);
+        assert_eq!(due_notices(&s, &mut NotifyState::default(), ON, NOW), []);
     }
 
     #[test]

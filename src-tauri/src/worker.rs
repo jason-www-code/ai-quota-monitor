@@ -1,9 +1,10 @@
 //! 背景執行緒：收取新資料、向 Codex 與 AGY 查詢、更新圖示與畫面。
 
 use crate::{notifications, tray};
+use quota_core::poll::Why;
 use quota_core::tool::Tool;
-use quota_host::query;
 use quota_host::state::Store;
+use quota_host::{connect, query};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -20,9 +21,14 @@ pub fn start(app: AppHandle) {
         let app = app.clone();
         std::thread::spawn(move || loop {
             let store = app.state::<Store>();
-            if let Some(place) = store.poll_due(tool, now()) {
-                let result = query::read(tool, &place);
-                store.record(tool, result, now());
+            if let Some((place, why)) = store.poll_due(tool, now()) {
+                // 沒有人在等的時候，不要把已經關掉的 WSL 又叫醒。
+                if why == Why::Schedule && connect::is_asleep(&place) {
+                    store.skip(tool, now());
+                } else {
+                    let result = query::read(tool, &place);
+                    store.record(tool, &place, result, now());
+                }
             }
             std::thread::sleep(EVERY);
         });

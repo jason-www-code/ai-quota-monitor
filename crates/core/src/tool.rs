@@ -95,7 +95,7 @@ impl ReadError {
             ReadError::BadFormat => {
                 format!("看不懂 {cli} 提供的額度，可能需要更新 {cli} 或本程式。")
             }
-            ReadError::Failed(why) => format!("{cli} 無法提供額度：{why}"),
+            ReadError::Failed(why) => format!("{cli} 無法提供額度：{}", shorten(why)),
         }
     }
 }
@@ -108,19 +108,46 @@ impl ReadError {
         if sign_in.iter().any(|words| lower.contains(words)) {
             return ReadError::SignedOut;
         }
-        // 沒有終端機時，互動式的 bash 一定會先抱怨這兩句。
-        let noise = ["terminal process group", "no job control in this shell"];
+        // 前兩句是互動式的 bash 沒有終端機時的抱怨，後兩句是 wsl.exe 附在錯誤後面的說明。
+        let noise = [
+            "terminal process group",
+            "no job control in this shell",
+            "Wsl/",
+            "github.com/microsoft/WSL",
+        ];
         let line = text
             .lines()
             .map(str::trim)
             .rfind(|line| !line.is_empty() && !noise.iter().any(|n| line.contains(n)));
-        ReadError::Failed(line.unwrap_or("沒有說明原因").chars().take(200).collect())
+        ReadError::Failed(line.unwrap_or("沒有說明原因").into())
+    }
+}
+
+/// 變成一行，最多 200 個字。有的錯誤訊息會帶著一整個網頁。
+fn shorten(text: &str) -> String {
+    const LONGEST: usize = 200;
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(LONGEST) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_reasons_are_cut_to_one_short_line() {
+        let page = format!("403 <html>\n\n{}", "x".repeat(5_000));
+        let text = ReadError::Failed(page).message(Tool::Codex);
+        assert!(
+            text.starts_with("Codex CLI 無法提供額度：403 <html> xxx"),
+            "{text}"
+        );
+        assert!(text.ends_with('…') && text.chars().count() < 230, "{text}");
+        assert!(!text.contains('\n'));
+    }
 
     #[test]
     fn explains_from_text() {
@@ -139,6 +166,10 @@ mod tests {
                 "oops\nbash: cannot set terminal process group (-1): x\nbash: no job control in this shell"
             ),
             failed("oops")
+        );
+        assert_eq!(
+            ReadError::explain("找不到發行版。\n錯誤碼： Wsl/Service/WSL_E_DISTRO_NOT_FOUND\n如果這是未預期的錯誤，請在 https://github.com/microsoft/WSL/issues 提交新問題。"),
+            failed("找不到發行版。")
         );
     }
 }

@@ -4,7 +4,7 @@ use crate::connect::Place;
 use crate::inbox;
 use chrono::TimeZone;
 use quota_core::notify::{due_notices, message, NotifyState, Prefs};
-use quota_core::poll::Poll;
+use quota_core::poll::{Poll, Why};
 use quota_core::tool::{Account, Pool, ReadError, Tool};
 use quota_core::usage::{parse_statusline, Snapshot, WindowKind};
 use quota_core::view::{panel, PanelView, Source};
@@ -20,6 +20,8 @@ pub struct AppState {
     /// 連接成功的工具。只有這些會顯示。
     pub links: BTreeMap<Tool, Link>,
     pub prefs: Prefs,
+    /// 曾經連接成功過。
+    pub connected_before: bool,
 }
 
 /// 一個已連接的工具。
@@ -167,6 +169,11 @@ impl Store {
         });
     }
 
+    /// 是不是第一次連接成功。只有第一次會回答「是」。
+    pub fn first_connection(&self) -> bool {
+        self.update(|s| !std::mem::replace(&mut s.connected_before, true))
+    }
+
     /// 取消連接，並刪掉這個工具的資料。
     pub fn unlink(&self, tool: Tool) {
         self.update(|s| s.links.remove(&tool));
@@ -177,8 +184,8 @@ impl Store {
         lock(&self.polls).asked_at = now;
     }
 
-    /// 現在該不該讀取這個工具的額度。要讀取時回傳它的位置。
-    pub fn poll_due(&self, tool: Tool, now: i64) -> Option<Place> {
+    /// 現在該不該讀取這個工具的額度。要讀取時回傳它的位置與原因。
+    pub fn poll_due(&self, tool: Tool, now: i64) -> Option<(Place, Why)> {
         let (place, reset_at) = self.read(|s| {
             let link = s.links.get(&tool)?;
             // 讀到之後才發生的重置，表示手上的數字已經不能用。
@@ -195,26 +202,36 @@ impl Store {
         let mut polls = lock(&self.polls);
         let asked_at = polls.asked_at;
         let poll = polls.each.entry(tool).or_default();
-        poll.due(now, asked_at, reset_at).then_some(place)
+        Some((place, poll.why(now, asked_at, reset_at)?))
     }
 
-    /// 記下讀取的結果。失敗時保留上一次的數字。
-    pub fn record(&self, tool: Tool, result: Result<Account, ReadError>, now: i64) {
-        lock(&self.polls)
-            .each
-            .entry(tool)
-            .or_default()
-            .record(now, result.as_ref().err());
-        self.update(|s| {
-            // 讀取期間可能已經取消連接。
-            let Some(link) = s.links.get_mut(&tool) else {
-                return;
+    /// 時間到了，但這次不讀取。
+    pub fn skip(&self, tool: Tool, now: i64) {
+        lock(&self.polls).each.entry(tool).or_default().skip(now);
+    }
+
+    /// 記下從 `place` 讀取的結果。失敗時保留上一次的數字。
+    pub fn record(&self, tool: Tool, place: &Place, result: Result<Account, ReadError>, now: i64) {
+        let error = result.as_ref().err().cloned();
+        let is_current = self.update(|s| {
+            // 讀取期間可能已經取消連接，或改連到別的位置。
+            let Some(link) = s.links.get_mut(&tool).filter(|link| link.place == *place) else {
+                return false;
             };
             match result {
                 Ok(account) => link.accept(account),
                 Err(e) => link.trouble = Some(e.message(tool)),
             }
+            true
         });
+        if is_current {
+            let mut polls = lock(&self.polls);
+            polls
+                .each
+                .entry(tool)
+                .or_default()
+                .record(now, error.as_ref());
+        }
     }
 
     /// 收取新資料，算出現在要顯示的內容與要發的通知。
@@ -257,6 +274,7 @@ pub fn load(path: &Path) -> AppState {
             .entry(Tool::Claude)
             .or_insert_with(|| old.into());
     }
+    state.connected_before |= !state.links.is_empty();
     state
 }
 
@@ -311,6 +329,7 @@ mod tests {
         agy.plan = Some("X".into());
         agy.pools.insert(Pool::AgyOther, PoolState::default());
         s.links.insert(Tool::Agy, agy);
+        s.connected_before = true;
         s
     }
 
@@ -345,6 +364,10 @@ mod tests {
         let store = Store::open(dir);
         store.link(Tool::Claude, ubuntu(), None, NOW);
         store
+    }
+
+    fn due(store: &Store, tool: Tool, now: i64) -> Option<Place> {
+        store.poll_due(tool, now).map(|(place, _)| place)
     }
 
     fn numbers(view: &PanelView) -> Vec<&str> {
@@ -503,6 +526,7 @@ mod tests {
         let pool = &link.pools[&Pool::Claude];
         assert_eq!(pool.snapshot.five_hour.as_ref().unwrap().used, 31.0);
         assert_ne!(pool.notify, NotifyState::default());
+        assert!(s.connected_before); // 自動啟動已經設定過，不要再改使用者的選擇
 
         // 還沒連接的 0.1.0 沒有東西要保留。
         fs::write(&path, r#"{"prefs":{},"connection":null}"#).unwrap();
@@ -556,23 +580,28 @@ mod tests {
     fn polling_follows_the_schedule() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path());
-        assert_eq!(store.poll_due(Tool::Codex, NOW), None); // 沒有連接就不讀
+        assert_eq!(due(&store, Tool::Codex, NOW), None); // 沒有連接就不讀
 
         let reset = NOW + 120;
         store.link(Tool::Codex, ubuntu(), Some(codex(41.0, reset, NOW)), NOW);
-        assert_eq!(store.poll_due(Tool::Codex, NOW + 90), None);
+        assert_eq!(due(&store, Tool::Codex, NOW + 90), None);
         store.ask(NOW + 80);
-        assert_eq!(store.poll_due(Tool::Codex, NOW + 90), Some(ubuntu()));
-        assert_eq!(store.poll_due(Tool::Agy, NOW + 90), None);
+        assert_eq!(due(&store, Tool::Codex, NOW + 90), Some(ubuntu()));
+        assert_eq!(due(&store, Tool::Agy, NOW + 90), None);
 
-        store.record(Tool::Codex, Ok(codex(42.0, reset, NOW + 90)), NOW + 90);
+        store.record(
+            Tool::Codex,
+            &ubuntu(),
+            Ok(codex(42.0, reset, NOW + 90)),
+            NOW + 90,
+        );
         assert_eq!(numbers(&store.view(NOW + 90, &Utc)), ["剩 58%"]);
-        assert_eq!(store.poll_due(Tool::Codex, NOW + 140), None);
-        assert_eq!(store.poll_due(Tool::Codex, NOW + 150), Some(ubuntu())); // 剛重置
+        assert_eq!(due(&store, Tool::Codex, NOW + 140), None);
+        assert_eq!(due(&store, Tool::Codex, NOW + 150), Some(ubuntu())); // 剛重置
 
         // 重新開啟程式時馬上讀一次。
         let reopened = Store::open(dir.path());
-        assert_eq!(reopened.poll_due(Tool::Codex, NOW + 91), Some(ubuntu()));
+        assert_eq!(due(&reopened, Tool::Codex, NOW + 91), Some(ubuntu()));
     }
 
     #[test]
@@ -581,7 +610,7 @@ mod tests {
         let store = Store::open(dir.path());
         let account = codex(41.0, NOW + 9_000, NOW);
         store.link(Tool::Codex, ubuntu(), Some(account.clone()), NOW);
-        store.record(Tool::Codex, Err(ReadError::SignedOut), NOW + 300);
+        store.record(Tool::Codex, &ubuntu(), Err(ReadError::SignedOut), NOW + 300);
         let view = store.view(NOW + 300, &Utc);
         assert_eq!(numbers(&view), ["剩 59%"]);
         assert!(
@@ -589,20 +618,58 @@ mod tests {
             "{}",
             view.footer
         );
-        assert_eq!(store.poll_due(Tool::Codex, NOW + 99_999), None);
+        assert_eq!(due(&store, Tool::Codex, NOW + 99_999), None);
 
         // 重新連接後恢復正常。
         store.link(Tool::Codex, ubuntu(), Some(account), NOW + 400);
         assert!(!store.view(NOW + 400, &Utc).footer.contains("登入"));
-        assert_eq!(store.poll_due(Tool::Codex, NOW + 700), Some(ubuntu()));
+        assert_eq!(due(&store, Tool::Codex, NOW + 700), Some(ubuntu()));
     }
 
     #[test]
-    fn result_after_disconnecting_is_ignored() {
+    fn result_for_another_connection_is_ignored() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path());
-        store.record(Tool::Codex, Ok(codex(41.0, NOW + 60, NOW)), NOW);
+        let old = || Ok(codex(41.0, NOW + 9_000, NOW));
+        store.record(Tool::Codex, &ubuntu(), old(), NOW);
         assert!(store.view(NOW, &Utc).tools.is_empty());
+
+        // 讀取期間改連到別的位置：舊的結果和錯誤都不能算在新的連接上。
+        let fresh = codex(10.0, NOW + 9_000, NOW);
+        store.link(Tool::Codex, Place::Host, Some(fresh), NOW);
+        store.record(Tool::Codex, &ubuntu(), old(), NOW + 1);
+        store.record(Tool::Codex, &ubuntu(), Err(ReadError::SignedOut), NOW + 1);
+        let view = store.view(NOW + 1, &Utc);
+        assert_eq!(numbers(&view), ["剩 90%"]);
+        assert!(!view.footer.contains("登入"), "{}", view.footer);
+        assert_eq!(due(&store, Tool::Codex, NOW + 300), Some(Place::Host));
+    }
+
+    #[test]
+    fn skipped_poll_waits_until_the_user_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path());
+        store.link(Tool::Codex, ubuntu(), Some(codex(1.0, 0, NOW)), NOW);
+        assert_eq!(
+            store.poll_due(Tool::Codex, NOW + 300),
+            Some((ubuntu(), Why::Schedule))
+        );
+        store.skip(Tool::Codex, NOW + 300);
+        assert_eq!(store.poll_due(Tool::Codex, NOW + 302), None);
+        store.ask(NOW + 303);
+        assert_eq!(
+            store.poll_due(Tool::Codex, NOW + 304),
+            Some((ubuntu(), Why::Asked))
+        );
+    }
+
+    #[test]
+    fn autostart_is_turned_on_only_the_first_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path());
+        assert!(store.first_connection());
+        assert!(!store.first_connection());
+        assert!(!Store::open(dir.path()).first_connection());
     }
 
     #[test]
@@ -617,7 +684,7 @@ mod tests {
             notices[0].starts_with("Codex 每 5 小時額度約 "),
             "{notices:?}"
         );
-        store.record(Tool::Codex, Ok(fast(NOW + 300)), NOW + 300);
+        store.record(Tool::Codex, &ubuntu(), Ok(fast(NOW + 300)), NOW + 300);
         assert!(store.tick(NOW + 300, &Utc).notices.is_empty());
     }
 }

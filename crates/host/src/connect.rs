@@ -62,6 +62,8 @@ pub enum Disconnected {
     Restored,
     /// status line 在連接後被別人改過，所以沒有動它。
     ChangedByOthers,
+    /// 已經移除本程式的 status line，但找不到原本是什麼的記錄。
+    NoRecord,
 }
 
 /// Claude Code 那一端的檔案。Windows 程式要經由 `wsl.exe` 才能正確讀寫 WSL 裡的檔案。
@@ -194,32 +196,40 @@ fn install(
     if let Some(before) = &before {
         files.write(&backup_path(stamp), before)?;
     }
-    let result = write_script(files, &bridge, inbox)
-        .and_then(|()| write_original(files, patched.original.as_ref()))
-        .map_err(ConnectError::from)
-        .and_then(|()| replace_settings(files, &patched.text, before.as_deref(), stamp));
-    if result.is_err() {
+    let prepared = write_script(files, &bridge, inbox)
+        .and_then(|()| write_original(files, patched.original.as_ref()));
+    if let Err(e) = prepared {
         remove_bridge(files, &bridge);
+        return Err(e.into());
     }
-    result
+    replace_settings(files, &patched.text, before.as_deref(), stamp).map_err(|failure| {
+        // 沒有恢復成功時，設定可能已經指向橋接腳本；刪掉它會連原本的 status line 一起弄丟。
+        if failure.restored {
+            remove_bridge(files, &bridge);
+        }
+        failure.error
+    })
 }
 
 fn uninstall(files: &dyn Files, bridge: Bridge, stamp: &str) -> Result<Disconnected, ConnectError> {
     let before = files.read(SETTINGS)?;
-    let original: Option<Value> = match files.read(&in_dir(ORIGINAL))? {
-        None => None,
-        Some(text) => Some(serde_json::from_str(&text).map_err(|_| {
+    let record = files.read(&in_dir(ORIGINAL))?;
+    // 記錄的內容是 null，表示原本就沒有 status line。
+    let original: Option<Value> = serde_json::from_str(record.as_deref().unwrap_or("null"))
+        .map_err(|_| {
             ConnectError::Failed(format!(
                 "原本的 status line 記錄已損壞，無法自動還原。請用 ~/{SETTINGS}.backup- 開頭的備份手動還原。"
             ))
-        })?),
-    };
+        })?;
     let text = before.as_deref().unwrap_or_default();
     let result = match claude_settings::disconnect(text, &bridge.command(), original.as_ref()) {
         Ok(after) => {
             files.write(&backup_path(stamp), text)?;
-            replace_settings(files, &after, before.as_deref(), stamp)?;
-            Disconnected::Restored
+            replace_settings(files, &after, before.as_deref(), stamp).map_err(|f| f.error)?;
+            match record {
+                Some(_) => Disconnected::Restored,
+                None => Disconnected::NoRecord,
+            }
         }
         Err(PatchError::ChangedByOthers) => Disconnected::ChangedByOthers,
         Err(_) => return Err(ConnectError::InvalidSettings),
@@ -244,15 +254,19 @@ fn write_script(files: &dyn Files, bridge: &Bridge, inbox: &str) -> io::Result<(
 fn write_original(files: &dyn Files, original: Option<&Value>) -> io::Result<()> {
     // 先清掉以前留下的，避免執行到不相干的指令。
     files.remove(&in_dir("original-command"))?;
-    files.remove(&in_dir(ORIGINAL))?;
-    let Some(original) = original else {
-        return Ok(());
-    };
+    // 原本沒有 status line 也要寫明，取消連接時才分得出是沒有還是記錄不見了。
+    let original = original.unwrap_or(&Value::Null);
     files.write(&in_dir(ORIGINAL), &original.to_string())?;
     match original["command"].as_str() {
         Some(command) => files.write(&in_dir("original-command"), command),
         None => Ok(()),
     }
+}
+
+struct NotReplaced {
+    /// 設定檔確定已經恢復成原本的內容。
+    restored: bool,
+    error: ConnectError,
 }
 
 /// 寫入新設定並讀回來確認。有任何問題就恢復成 `before`。
@@ -261,7 +275,7 @@ fn replace_settings(
     after: &str,
     before: Option<&str>,
     stamp: &str,
-) -> Result<(), ConnectError> {
+) -> Result<(), NotReplaced> {
     let why = match files
         .write(SETTINGS, after)
         .and_then(|()| files.read(SETTINGS))
@@ -274,13 +288,18 @@ fn replace_settings(
         Some(before) => files.write(SETTINGS, before),
         None => files.remove(SETTINGS),
     };
-    Err(ConnectError::Failed(match restored {
-        Ok(()) => format!("無法寫入 Claude Code 的設定（{why}），已恢復成原本的內容。"),
-        Err(_) => format!(
-            "無法寫入 Claude Code 的設定（{why}），也無法自動恢復。原本的內容備份在 ~/{}。",
-            backup_path(stamp)
-        ),
-    }))
+    let restored = restored.is_ok();
+    Err(NotReplaced {
+        restored,
+        error: ConnectError::Failed(if restored {
+            format!("無法寫入 Claude Code 的設定（{why}），已恢復成原本的內容。")
+        } else {
+            format!(
+                "無法寫入 Claude Code 的設定（{why}），也無法自動恢復。原本的內容備份在 ~/{}。",
+                backup_path(stamp)
+            )
+        }),
+    })
 }
 
 fn remove_bridge(files: &dyn Files, bridge: &Bridge) {
@@ -324,12 +343,31 @@ impl Files for HostFiles {
 
 /// 可以選擇的 WSL 發行版，第一個是預設的。Mac 與沒有 WSL 的電腦回傳空的清單。
 pub fn list_distros() -> Vec<String> {
-    #[cfg(windows)]
-    if let Ok(out) = wsl().args(["--list", "--quiet"]).output() {
-        if out.status.success() {
-            return parse_distros(&out.stdout);
-        }
+    distros(&["--list", "--quiet"])
+}
+
+/// 現在讀取這個位置，會不會把已經關掉的 WSL 叫醒。
+pub fn is_asleep(place: &Place) -> bool {
+    match place {
+        Place::Host => false,
+        Place::Wsl { distro } => !distros(&["--list", "--running", "--quiet"])
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(distro)),
     }
+}
+
+/// 只是詢問 Windows，不會啟動 WSL。
+#[cfg(windows)]
+fn distros(args: &[&str]) -> Vec<String> {
+    let limit = std::time::Duration::from_secs(10);
+    match crate::process::output(wsl().args(args), "", limit) {
+        Ok(out) if out.status.success() => parse_distros(&out.stdout),
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(not(windows))]
+fn distros(_: &[&str]) -> Vec<String> {
     Vec::new()
 }
 
@@ -384,24 +422,15 @@ struct WslFiles {
 impl WslFiles {
     /// 在發行版裡執行固定的腳本。`args` 是 `$1`、`$2`…，檔案內容走 stdin，都不拼進腳本。
     fn run(&self, script: &str, args: &[&str], stdin: &str) -> io::Result<std::process::Output> {
-        use std::io::Write;
-        use std::process::Stdio;
+        /// WSL 卡住時不能一直等。平常不到一秒，剛開機時要好幾秒。
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(40);
         let mut command = wsl();
         command.args(["-d", &self.distro, "--exec"]);
         if let Some(home) = &self.home {
             command.args(["env", &format!("HOME={home}")]);
         }
-        let mut child = command
-            .args(["sh", "-c", script, "sh"])
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        if let Some(mut pipe) = child.stdin.take() {
-            let _ = pipe.write_all(stdin.as_bytes()); // 腳本提早結束時，由結束代碼回報
-        }
-        child.wait_with_output()
+        command.args(["sh", "-c", script, "sh"]).args(args);
+        crate::process::output(&mut command, stdin, LIMIT)
     }
 
     fn check(out: std::process::Output) -> io::Result<String> {
@@ -472,6 +501,8 @@ mod tests {
     struct Memory {
         files: RefCell<BTreeMap<String, String>>,
         fail_write: Cell<Option<&'static str>>,
+        /// 之後的每一次寫入也都失敗。
+        keeps_failing: Cell<bool>,
     }
 
     impl Memory {
@@ -497,7 +528,9 @@ mod tests {
         }
         fn write(&self, path: &str, text: &str) -> io::Result<()> {
             if self.fail_write.get() == Some(path) {
-                self.fail_write.set(None);
+                if !self.keeps_failing.get() {
+                    self.fail_write.set(None);
+                }
                 self.files
                     .borrow_mut()
                     .insert(path.into(), text[..text.len() / 2].into());
@@ -623,6 +656,42 @@ mod tests {
                 m.names()
             );
         }
+    }
+
+    #[test]
+    fn failed_rollback_keeps_what_is_needed_to_recover() {
+        let m = Memory::with_settings(MINE);
+        m.fail_write.set(Some(SETTINGS));
+        m.keeps_failing.set(true);
+        let error = install(&m, Bridge::Sh, INBOX, STAMP).unwrap_err();
+        assert!(error.to_string().contains("backup-"), "{error}");
+        // 設定可能已經指向橋接腳本，所以腳本和原本的 status line 都要留著。
+        for name in ["bridge.sh", "original-command", ORIGINAL] {
+            assert!(m.get(&in_dir(name)).is_some(), "{name}");
+        }
+        assert_eq!(m.get(&backup_path(STAMP)).unwrap(), MINE);
+
+        // 其實已經寫進去了，只是讀回來時失敗：之後仍能完整還原。
+        m.fail_write.set(None);
+        let patched = claude_settings::connect(MINE, &Bridge::Sh.command()).unwrap();
+        m.write(SETTINGS, &patched.text).unwrap();
+        install(&m, Bridge::Sh, INBOX, STAMP).unwrap();
+        assert_eq!(uninstall(&m, Bridge::Sh, STAMP), Ok(Disconnected::Restored));
+        assert_eq!(m.settings(), MINE);
+    }
+
+    #[test]
+    fn missing_record_is_not_reported_as_restored() {
+        let m = Memory::with_settings(MINE);
+        install(&m, Bridge::Sh, INBOX, STAMP).unwrap();
+        m.remove(&in_dir(ORIGINAL)).unwrap();
+        assert_eq!(uninstall(&m, Bridge::Sh, STAMP), Ok(Disconnected::NoRecord));
+
+        // 原本就沒有 status line 時，記錄裡會寫明。
+        let m = Memory::with_settings(PLAIN);
+        install(&m, Bridge::Sh, INBOX, STAMP).unwrap();
+        assert_eq!(uninstall(&m, Bridge::Sh, STAMP), Ok(Disconnected::Restored));
+        assert_eq!(m.settings(), PLAIN);
     }
 
     #[test]

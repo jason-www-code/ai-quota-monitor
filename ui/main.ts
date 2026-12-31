@@ -29,7 +29,6 @@ interface PanelView {
 interface Setup {
   connected: Tool[];
   windows: boolean;
-  distros: string[];
 }
 interface Settings {
   autostart: boolean;
@@ -150,6 +149,10 @@ const host = document.querySelector<HTMLInputElement>('input[name="place"][value
 const distro = byId<HTMLSelectElement>('distro');
 const connected = new Set<Tool>();
 let setupFrom: View | null = null;
+/** 正在詢問有哪些 WSL。 */
+let loading = false;
+/** 第幾次打開連接畫面，用來略過太晚回來的結果。 */
+let visit = 0;
 
 type State = 'idle' | 'busy' | 'connected' | 'failed';
 
@@ -170,16 +173,17 @@ const wanted = () => TOOLS.map((t) => t.id).filter((id) => !connected.has(id) &&
 
 function refreshSetup(busy = false) {
   for (const [tool, { box }] of choices) box.disabled = busy || connected.has(tool);
-  for (const el of [host, distro]) el.disabled = busy;
+  host.disabled = distro.disabled = busy || loading;
   wsl.disabled = busy || distro.options.length === 0;
   byId('distro_choice').hidden = !wsl.checked || distro.options.length < 2;
-  button('connect').disabled = busy || wanted().length === 0;
+  button('connect').disabled = busy || loading || wanted().length === 0;
   button('close_setup').disabled = button('done').disabled = busy;
 }
 
 /** `select` 是要先勾好的工具，`from` 是按返回時回去的畫面。 */
 async function openSetup(select: Tool[], from: View | null = null) {
   const setup = await invoke<Setup>('get_setup');
+  const mine = ++visit;
   setupFrom = from;
   connected.clear();
   for (const { id } of TOOLS) {
@@ -188,13 +192,25 @@ async function openSetup(select: Tool[], from: View | null = null) {
   }
   byId('setup_bar').hidden = from === null;
   byId('place').hidden = !setup.windows;
-  distro.replaceChildren(...setup.distros.map((name) => new Option(name, name)));
-  (setup.distros.length > 0 ? wsl : host).checked = true;
-  button('connect').textContent = '連接';
+  distro.replaceChildren();
+  wsl.checked = false;
+  host.checked = !setup.windows;
+  loading = setup.windows;
+  button('connect').textContent = loading ? '準備中…' : '連接';
   button('connect').className = 'primary';
   button('done').hidden = true;
   refreshSetup();
   show('setup');
+  if (!loading) return;
+
+  // WSL 可能要等幾秒才回答，先把畫面顯示出來。
+  const distros = await invoke<string[]>('get_distros');
+  if (mine !== visit) return;
+  distro.replaceChildren(...distros.map((name) => new Option(name, name)));
+  (distros.length > 0 ? wsl : host).checked = true;
+  loading = false;
+  button('connect').textContent = '連接';
+  refreshSetup();
 }
 
 byId('connect_form').addEventListener('change', () => refreshSetup());
@@ -251,6 +267,7 @@ async function openSettings(message = '') {
   for (const [tool, box] of watched) box.checked = s.connected.includes(tool);
   byId('blocked').hidden = !s.notifications_blocked;
   byId('settings_message').textContent = message;
+  byId('forget').hidden = true;
   show('settings');
 }
 
@@ -272,27 +289,41 @@ for (const name of ['running_out', 'restored']) {
   input(name).addEventListener('change', () => change(() => invoke('set_pref', { name, value: input(name).checked })));
 }
 
+const RESTORED = {
+  restored: 'Claude Code 的設定已恢復原狀。',
+  changed_by_others: '你的 status line 在連接後有改過，所以沒有更動它。',
+  no_record:
+    '已移除本程式的 status line，但找不到原本的記錄。如果你原本有設定，請從 ~/.claude/settings.json.backup- 開頭的備份找回。',
+};
+
+/** `force` 表示不管 Claude Code 的設定，只從本程式移除。 */
+async function disconnect(tool: Tool, force = false) {
+  const title = TOOLS.find((t) => t.id === tool)!.title;
+  // 經由 WSL 要等幾秒，完成前不能離開，才看得到結果。
+  const controls = [...watched.values(), button('close_settings'), button('forget')];
+  for (const el of controls) el.disabled = true;
+  byId('settings_message').textContent = `正在取消連接 ${title}…`;
+  try {
+    const result = await invoke<keyof typeof RESTORED>('disconnect', { tool, force });
+    let message = `已取消連接 ${title}。`;
+    if (tool === 'claude') message += force ? 'Claude Code 的設定沒有更動。' : RESTORED[result];
+    await openSettings(message);
+  } catch (error) {
+    await openSettings(String(error));
+    byId('forget').hidden = tool !== 'claude';
+  } finally {
+    for (const el of controls) el.disabled = false;
+  }
+}
+
 for (const [tool, box] of watched) {
   box.addEventListener('change', () =>
     change(async () => {
       if (box.checked) return openSetup([tool], 'settings');
-      for (const b of watched.values()) b.disabled = true;
-      try {
-        const result = await invoke<'restored' | 'changed_by_others'>('disconnect', { tool });
-        const title = TOOLS.find((t) => t.id === tool)!.title;
-        let message = `已取消連接 ${title}。`;
-        if (tool === 'claude') {
-          message +=
-            result === 'restored'
-              ? 'Claude Code 的設定已恢復原狀。'
-              : '你的 status line 在連接後有改過，所以沒有更動它。';
-        }
-        await openSettings(message);
-      } finally {
-        for (const b of watched.values()) b.disabled = false;
-      }
+      await disconnect(tool);
     }));
 }
+byId('forget').addEventListener('click', () => void disconnect('claude', true));
 
 await listen<PanelView>('panel-changed', (e) => renderPanel(e.payload));
 const first = await invoke<PanelView>('get_panel');

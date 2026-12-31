@@ -84,7 +84,7 @@ h1, h2, h3, h4, p { margin: 0; }
 
 #empty { display: flex; flex-direction: column; align-items: center; gap: 16px; padding: 56px 0 64px; color: var(--muted); font-size: 15px; }
 
-footer { flex: none; padding: 9px 20px 10px; font-size: 13px; color: var(--muted); white-space: pre-line; text-wrap: pretty; }
+footer { flex: none; padding: 9px 20px 10px; font-size: 13px; color: var(--muted); white-space: pre-line; text-wrap: pretty; overflow-wrap: anywhere; max-height: 200px; overflow-y: auto; scrollbar-width: thin; }
 footer:empty { display: none; }
 
 /* 控制項 */

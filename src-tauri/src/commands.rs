@@ -1,9 +1,9 @@
 //! 給畫面呼叫的指令。錯誤以可以直接顯示的文字回傳。
 
 use crate::{notifications, popover, worker};
-use quota_core::tool::Tool;
+use quota_core::tool::{ReadError, Tool};
 use quota_core::view::PanelView;
-use quota_host::connect::{self, Disconnected, Place};
+use quota_host::connect::{self, ConnectError, Disconnected, Place};
 use quota_host::query;
 use quota_host::state::Store;
 use serde::Serialize;
@@ -30,8 +30,6 @@ pub fn fit(app: AppHandle, height: f64, pinned: bool) {
 pub struct Setup {
     connected: Vec<Tool>,
     windows: bool,
-    /// 第一個是預設的發行版。
-    distros: Vec<String>,
 }
 
 fn connected(app: &AppHandle) -> Vec<Tool> {
@@ -40,12 +38,17 @@ fn connected(app: &AppHandle) -> Vec<Tool> {
 }
 
 #[tauri::command]
-pub async fn get_setup(app: AppHandle) -> Setup {
+pub fn get_setup(app: AppHandle) -> Setup {
     Setup {
         connected: connected(&app),
         windows: cfg!(windows),
-        distros: blocking(connect::list_distros).await,
     }
+}
+
+/// 可以選擇的 WSL 發行版，第一個是預設的。WSL 沒有回應時要等一下，所以和 `get_setup` 分開。
+#[tauri::command]
+pub async fn get_distros() -> Vec<String> {
+    blocking(connect::list_distros).await
 }
 
 /// 連接並驗證一個工具。成功才會記下來，也才會顯示。
@@ -56,31 +59,41 @@ pub async fn connect(app: AppHandle, tool: Tool, place: Place) -> Result<(), Str
     let account = blocking(move || match tool {
         Tool::Claude => connect::connect(&target, &inbox, &stamp())
             .map(|()| None)
-            .map_err(|e| e.to_string()),
+            .map_err(|e| (e == ConnectError::NotInstalled, e.to_string())),
         _ => query::read(tool, &target)
             .map(Some)
-            .map_err(|e| e.message(tool)),
+            .map_err(|e| (e == ReadError::NotInstalled, e.message(tool))),
     })
-    .await?;
-    let first = connected(&app).is_empty();
-    app.state::<Store>()
-        .link(tool, place, account, worker::now());
-    if first {
-        // 自動啟動預設是開的，但要連接成功後才啟用。失敗時可以在設定裡再試一次。
+    .await
+    .map_err(|(missing, text)| {
+        // 執行中的 Windows 程式看不到剛改過的 PATH。WSL 與 Mac 每次都經過新的登入 shell，不受影響。
+        if missing && cfg!(windows) && place == Place::Host {
+            text + "如果剛安裝好，請先結束本程式再重新打開。"
+        } else {
+            text
+        }
+    })?;
+    let store = app.state::<Store>();
+    store.link(tool, place, account, worker::now());
+    if store.first_connection() {
+        // 自動啟動預設是開的，但要第一次連接成功才啟用，之後都照使用者的設定。
         let _ = app.autolaunch().enable();
     }
     Ok(())
 }
 
+/// `force` 表示不管 Claude Code 的設定，只從本程式移除。它所在的 WSL 已經刪掉時，只能這樣做。
 #[tauri::command]
-pub async fn disconnect(app: AppHandle, tool: Tool) -> Result<Disconnected, String> {
+pub async fn disconnect(app: AppHandle, tool: Tool, force: bool) -> Result<Disconnected, String> {
     let link = app
         .state::<Store>()
         .read(|s| s.links.get(&tool).map(|link| link.place.clone()));
     let result = match (tool, link) {
-        (Tool::Claude, Some(place)) => blocking(move || connect::disconnect(&place, &stamp()))
-            .await
-            .map_err(|e| e.to_string())?,
+        (Tool::Claude, Some(place)) if !force => {
+            blocking(move || connect::disconnect(&place, &stamp()))
+                .await
+                .map_err(|e| e.to_string())?
+        }
         // 其他工具沒有改過任何設定。
         _ => Disconnected::Restored,
     };

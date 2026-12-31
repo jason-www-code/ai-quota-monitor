@@ -9,9 +9,20 @@ const LONGEST_SECS: i64 = 3_600;
 /// 任何情況下，兩次查詢至少相隔這麼久。
 const SHORTEST_SECS: i64 = 60;
 
+/// 為什麼現在要查詢。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    /// 使用者剛打開小視窗，正在等數字。
+    Asked,
+    /// 時間到了，沒有人在等。
+    Schedule,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Poll {
     last_try: Option<i64>,
+    /// 時間到了但決定不查詢，例如 WSL 沒有在執行。
+    skipped: Option<i64>,
     failures: u32,
     /// 需要使用者登入：不再自動讀取，否則 AGY 可能一直打開瀏覽器。
     paused: bool,
@@ -19,26 +30,35 @@ pub struct Poll {
 
 impl Poll {
     /// `asked_at` 是最近一次打開小視窗的時間，`reset_at` 是最近一次有額度重置的時間。
-    pub fn due(&self, now: i64, asked_at: i64, reset_at: Option<i64>) -> bool {
-        if self.paused {
-            return false;
+    pub fn why(&self, now: i64, asked_at: i64, reset_at: Option<i64>) -> Option<Why> {
+        let within =
+            |since: Option<i64>, secs| since.is_some_and(|t| (0..secs).contains(&(now - t)));
+        if self.paused || within(self.last_try, SHORTEST_SECS) {
+            return None;
         }
-        let Some(last) = self.last_try else {
-            return true;
-        };
-        let waited = now - last;
-        if waited < 0 {
-            return true; // 電腦的時間被往回調
+        if asked_at > self.last_try.unwrap_or(0) {
+            return Some(Why::Asked);
         }
-        if waited < SHORTEST_SECS {
-            return false;
+        if within(self.skipped, EVERY_SECS) {
+            return None;
         }
         let every = (EVERY_SECS << self.failures.min(4)).min(LONGEST_SECS);
-        waited >= every || asked_at > last || reset_at.is_some_and(|t| last < t + EVERY_SECS)
+        let just_reset = self
+            .last_try
+            .zip(reset_at)
+            .is_some_and(|(last, reset)| last < reset + EVERY_SECS);
+        // 還沒查過，或電腦的時間被往回調，也都算時間到了。
+        (!within(self.last_try, every) || just_reset).then_some(Why::Schedule)
+    }
+
+    /// 時間到了，但這次不查詢。下次時間到，或使用者打開小視窗時再說。
+    pub fn skip(&mut self, now: i64) {
+        self.skipped = Some(now);
     }
 
     pub fn record(&mut self, now: i64, error: Option<&ReadError>) {
         self.last_try = Some(now);
+        self.skipped = None;
         self.failures = match error {
             Some(_) => self.failures.saturating_add(1),
             None => 0,
@@ -60,6 +80,12 @@ mod tests {
             p.record(T, r.as_ref());
         }
         p
+    }
+
+    impl Poll {
+        fn due(&self, now: i64, asked_at: i64, reset_at: Option<i64>) -> bool {
+            self.why(now, asked_at, reset_at).is_some()
+        }
     }
 
     #[test]
@@ -110,5 +136,30 @@ mod tests {
     #[test]
     fn clock_moved_back_does_not_block_reading() {
         assert!(after(&[None]).due(T - 60 * MIN, 0, None));
+    }
+
+    #[test]
+    fn tells_whether_the_user_is_waiting() {
+        let p = after(&[None]);
+        assert_eq!(p.why(T + 90, T + 30, None), Some(Why::Asked));
+        assert_eq!(p.why(T + 400, T - 1, None), Some(Why::Schedule));
+        assert_eq!(p.why(T + 90, 0, Some(T + 80)), Some(Why::Schedule));
+        assert_eq!(Poll::default().why(T, 0, None), Some(Why::Schedule));
+        assert_eq!(Poll::default().why(T, T - 5, None), Some(Why::Asked));
+    }
+
+    #[test]
+    fn skipping_waits_but_the_user_does_not() {
+        // WSL 沒有在執行，這次不讀。
+        let mut p = after(&[None]);
+        p.skip(T + 300);
+        assert_eq!(p.why(T + 302, 0, None), None);
+        assert_eq!(p.why(T + 302, T + 301, None), Some(Why::Asked));
+        assert_eq!(p.why(T + 600, 0, None), Some(Why::Schedule));
+
+        let mut p = Poll::default();
+        p.skip(T);
+        assert_eq!(p.why(T + 2, 0, None), None);
+        assert_eq!(p.why(T + 2, T + 1, None), Some(Why::Asked));
     }
 }

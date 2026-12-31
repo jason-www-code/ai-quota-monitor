@@ -14,6 +14,9 @@ use tauri_plugin_autostart::MacosLauncher;
 /// 連接畫面大約的高度，載入完成後會換成實際的高度。
 const SETUP_HEIGHT: f64 = 456.0;
 
+/// 開機自動啟動時會帶上這個參數，這時不主動打開視窗。
+const AUTOSTARTED: &str = "--autostarted";
+
 fn main() {
     tauri::Builder::default()
         // 必須最先註冊：重複開啟程式時，只叫出已在執行的那一個。
@@ -23,13 +26,14 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
-            None,
+            Some(vec![AUTOSTARTED]),
         ))
         .invoke_handler(tauri::generate_handler![
             commands::get_panel,
             commands::hide_popover,
             commands::fit,
             commands::get_setup,
+            commands::get_distros,
             commands::connect,
             commands::disconnect,
             commands::get_settings,
@@ -53,7 +57,7 @@ fn main() {
             tray::create(app.handle())?;
             worker::start(app.handle().clone());
             // 圖示可能被收在「隱藏的圖示」裡，還沒連接時直接打開視窗，讓人知道下一步。
-            if first_time {
+            if first_time && !std::env::args().any(|arg| arg == AUTOSTARTED) {
                 // 畫面載入完成之前就要固定住，否則焦點一被搶走就會收起來。
                 popover::fit(app.handle(), SETUP_HEIGHT, true);
                 popover::show(app.handle(), None);

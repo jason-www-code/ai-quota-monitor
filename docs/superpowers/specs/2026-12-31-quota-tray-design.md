@@ -2,6 +2,7 @@
 
 - 日期：2026-12-31
 - 狀態：已核准（2026-12-31）
+- 後續：三個工具的版本以 `2026-12-31-three-tools-design.md` 為準，內容不同時看那一份
 - 畫面設計稿：https://claude.ai/artifact/RAYtCbjg2q9kgPcwHKDEBv#page-widget
 
 標示「（我的決定）」的項目是撰寫規格時補上的，不是使用者說過的要求，可以推翻。
