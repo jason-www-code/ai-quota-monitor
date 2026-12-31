@@ -64,6 +64,6 @@ Windows 另外有 `powershell -NoProfile -ExecutionPolicy Bypass -File tests\bri
 
 ## 發布
 
-- 推送分支只跑測試。推送 `v*` 或 `build-*` 標籤才會打包 Windows（NSIS）與 Mac（arm64、x64 的 DMG），檔案在該次執行的 Artifacts，不會建立 release。私人 repository 的 macOS 分鐘數以 10 倍計算，不要隨意打標籤。
+- 推送分支只跑測試。推送 `v*` 或 `build-*` 標籤才會打包 Windows（NSIS）與 Mac（arm64、x64 的 DMG），檔案在該次執行的 Artifacts。`v*` 還會建立 GitHub Release，README 的下載連結永遠指向最新的 Release，所以 Release 的檔名不能改。私人 repository 的 macOS 分鐘數以 10 倍計算，不要隨意打標籤。
 - 版本號要同時改：`package.json`、`package-lock.json`（兩處）、`src-tauri/tauri.conf.json`、三個 `Cargo.toml`，再讓 cargo 更新 `Cargo.lock`。
 - Mac 版沒有實機測試過，AGY 沒有用真實帳號執行過。

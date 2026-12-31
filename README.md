@@ -126,13 +126,15 @@ flowchart TB
 
 ### 安裝
 
-安裝檔在 GitHub 的 **Actions** 分頁（要登入 GitHub）：打開最近一次標籤是 `build-…` 的執行紀錄，從頁面最下方的 Artifacts 下載。
+點連結下載最新版，下載完成後打開檔案，照畫面安裝：
 
-| 系統 | Artifact |
+| 系統 | 下載 |
 |---|---|
-| Windows | `windows-x64-nsis` |
-| Mac（Apple Silicon） | `darwin-aarch64-dmg` |
-| Mac（Intel） | `darwin-x64-dmg` |
+| Windows | [**下載安裝檔（.exe）**](https://github.com/jason-www-code/ai-quota-monitor/releases/latest/download/AI-Quota-Monitor-Windows.exe) |
+| Mac（Apple Silicon，M 系列晶片） | [**下載安裝檔（.dmg）**](https://github.com/jason-www-code/ai-quota-monitor/releases/latest/download/AI-Quota-Monitor-Mac-Apple-Silicon.dmg) |
+| Mac（Intel） | [**下載安裝檔（.dmg）**](https://github.com/jason-www-code/ai-quota-monitor/releases/latest/download/AI-Quota-Monitor-Mac-Intel.dmg) |
+
+Mac 打開檔案後，把程式拖到「應用程式」資料夾。所有版本都在 [Releases](https://github.com/jason-www-code/ai-quota-monitor/releases)。
 
 安裝檔沒有簽章，第一次開啟時系統會警告：
 
