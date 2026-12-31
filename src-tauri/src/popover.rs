@@ -3,6 +3,7 @@
 use crate::tray;
 use quota_core::placement::{popover_origin, Rect};
 use quota_core::toggle::Toggle;
+use quota_host::state::Store;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 use tauri::{AppHandle, Manager, Monitor, PhysicalPosition, WebviewWindow, Window, WindowEvent};
@@ -57,9 +58,16 @@ pub fn on_tray_event(app: &AppHandle, event: TrayIconEvent) {
     }
 }
 
+fn is_connected(app: &AppHandle) -> bool {
+    app.state::<Store>().read(|s| s.connection.is_some())
+}
+
 pub fn on_window_event(window: &Window, event: &WindowEvent) {
     match event {
-        WindowEvent::Focused(false) => hide(window.app_handle()),
+        // 還沒連接時保持開著：第一次打開程式，焦點常會被其他視窗搶走，收起來就看不到連接畫面。
+        WindowEvent::Focused(false) if is_connected(window.app_handle()) => {
+            hide(window.app_handle());
+        }
         // Alt+F4 只收起視窗，程式繼續執行。
         WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
