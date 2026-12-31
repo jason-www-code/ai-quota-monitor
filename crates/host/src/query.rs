@@ -32,6 +32,42 @@ pub fn has_claude(place: &Place) -> bool {
         .is_ok_and(|end| end.succeeded())
 }
 
+/// 在 `place` 找不到工具時，看看是不是裝在另一邊。找到了就告訴使用者該怎麼選。
+pub fn elsewhere(tool: Tool, place: &Place) -> Option<String> {
+    let other = match place {
+        Place::Host => Place::Wsl {
+            distro: crate::connect::list_distros().into_iter().next()?,
+        },
+        Place::Wsl { .. } => Place::Host,
+    };
+    is_there(tool.command(), &other).then(|| found_at(tool, &other))?
+}
+
+fn found_at(tool: Tool, place: &Place) -> Option<String> {
+    let choice = match place {
+        Place::Host => "Windows",
+        Place::Wsl { .. } => "WSL",
+    };
+    let (name, cli) = (place.name()?, tool.cli());
+    let space = if name.is_ascii() { " " } else { "" };
+    Some(format!(
+        "在 {name}{space}找到了 {cli}，請改選「{choice}」再試一次。"
+    ))
+}
+
+fn is_there(name: &str, place: &Place) -> bool {
+    #[cfg(windows)]
+    if *place == Place::Host {
+        return find_program(name, program_dirs()).is_some();
+    }
+    run(shell(place, &lookup(name)), LIMIT).is_ok_and(|end| end.succeeded())
+}
+
+/// 只查有沒有這個指令，不執行它。Windows 的工具也會出現在 WSL 的 `PATH`，那不算。
+fn lookup(name: &str) -> String {
+    format!("p=$(command -v {name}) && case $p in /mnt/*) exit 1;; esac")
+}
+
 fn read_codex(command: Command, limit: Duration) -> Result<Account, ReadError> {
     let mut session = Session::start(command, true, limit)?;
     let version = env!("CARGO_PKG_VERSION");
@@ -106,7 +142,7 @@ fn shell(place: &Place, line: &str) -> Command {
             </dev/null 2>/dev/null | LC_ALL=C sed '/^@aiqm-end@$/q')
         vars=${vars##*@aiqm-begin@}
         eval "${vars%@aiqm-end@*}"
-        export BROWSER=true NO_COLOR=1
+        export BROWSER=true NO_COLOR=1 PATH="$PATH:$HOME/.local/bin:$HOME/.claude/local"
         eval "$1""#;
     let mut command = match place {
         Place::Host => Command::new("sh"),
@@ -127,7 +163,10 @@ fn program_dirs() -> Vec<std::path::PathBuf> {
         .map(|path| std::env::split_paths(&path).collect())
         .unwrap_or_default();
     dirs.extend(std::env::var_os("APPDATA").map(|d| std::path::Path::new(&d).join("npm")));
-    dirs.extend(std::env::home_dir().map(|d| d.join(".local").join("bin")));
+    if let Some(home) = std::env::home_dir() {
+        dirs.push(home.join(".local").join("bin"));
+        dirs.push(home.join(".claude").join("local"));
+    }
     dirs
 }
 
@@ -307,6 +346,20 @@ mod tests {
     use super::*;
 
     const SOON: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn says_where_the_tool_really_is() {
+        let ubuntu = Place::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        assert_eq!(
+            found_at(Tool::Claude, &ubuntu).as_deref(),
+            Some("在 WSL（Ubuntu）找到了 Claude Code，請改選「WSL」再試一次。")
+        );
+        let host =
+            cfg!(windows).then_some("在 Windows 找到了 Codex CLI，請改選「Windows」再試一次。");
+        assert_eq!(found_at(Tool::Codex, &Place::Host).as_deref(), host);
+    }
 
     #[cfg(unix)]
     mod unix {
@@ -490,6 +543,24 @@ mod tests {
         }
 
         #[test]
+        fn looks_for_tools_without_running_them() {
+            let home = tempfile::tempdir().unwrap();
+            let is_there = |name: &str| {
+                let mut c = shell(&Place::Host, &lookup(name));
+                c.env("HOME", home.path()).env("SHELL", "/bin/sh");
+                run(c, SOON).unwrap().succeeded()
+            };
+            assert!(!is_there("agy"));
+            // 官方安裝程式的位置，不一定在 PATH 裡。
+            let bin = home.path().join(".local").join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            install(&bin, "agy", "touch \"$HOME/ran\"");
+            assert!(is_there("agy"));
+            assert!(!home.path().join("ran").exists());
+            assert!(!is_there("codex"));
+        }
+
+        #[test]
         fn startup_files_cannot_interfere() {
             let home = tempfile::tempdir().unwrap();
             // 吃掉 stdin、印出看起來像登入提示的歡迎訊息，還留下占著輸出的背景程式。
@@ -556,6 +627,29 @@ mod tests {
             let mut c = Command::new(&cmd);
             c.args(["usage", "--json"]);
             assert_eq!(read_agy(c, SOON).unwrap().pools.len(), 2);
+        }
+
+        /// 使用者只在 WSL 裝了 Claude Code，連接時卻選了 Windows。
+        /// `USERPROFILE` 要先指到一個只有 `.claude\\settings.json` 的測試資料夾。
+        #[test]
+        #[ignore = "需要裝了 Claude Code 的 WSL，以及假的使用者資料夾"]
+        fn claude_only_in_wsl() {
+            let home = std::env::home_dir().unwrap();
+            assert!(home.ends_with("fake-home"), "{home:?} 不是測試資料夾");
+            let settings = home.join(".claude").join("settings.json");
+            let before = fs::read_to_string(&settings).unwrap();
+            let inbox = home.join("claude.json");
+            assert_eq!(
+                crate::connect::connect(&Place::Host, &inbox, "test"),
+                Err(crate::connect::ConnectError::NotInstalled)
+            );
+            assert_eq!(fs::read_to_string(&settings).unwrap(), before);
+            let hint = elsewhere(Tool::Claude, &Place::Host).unwrap();
+            assert!(hint.starts_with("在 WSL（"), "{hint}");
+            assert!(
+                hint.ends_with("找到了 Claude Code，請改選「WSL」再試一次。"),
+                "{hint}"
+            );
         }
 
         /// 經由真的 `wsl.exe`。`WSL_DISTRO` 是發行版，`WSL_CODEX` 是在裡面啟動 Codex 的指令。

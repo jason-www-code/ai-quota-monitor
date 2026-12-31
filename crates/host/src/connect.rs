@@ -23,6 +23,16 @@ pub enum Place {
     },
 }
 
+impl Place {
+    /// 顯示給人看的名稱。Mac 只有一個位置，不必說明，所以是 `None`。
+    pub fn name(&self) -> Option<String> {
+        match self {
+            Place::Host => cfg!(windows).then(|| "Windows".into()),
+            Place::Wsl { distro } => Some(format!("WSL（{distro}）")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectError {
     NotInstalled,
@@ -114,8 +124,8 @@ pub fn connect(place: &Place, inbox: &Path, stamp: &str) -> Result<(), ConnectEr
     match place {
         Place::Host => {
             let (files, bridge) = host()?;
-            require_claude(&files, installed)?;
-            install(&files, bridge, &inbox.to_string_lossy(), stamp)
+            let inbox = || Ok(inbox.to_string_lossy().into_owned());
+            connect_to(&files, installed, bridge, inbox, stamp)
         }
         #[cfg(windows)]
         Place::Wsl { distro } => {
@@ -123,9 +133,8 @@ pub fn connect(place: &Place, inbox: &Path, stamp: &str) -> Result<(), ConnectEr
                 distro: distro.clone(),
                 home: None,
             };
-            require_claude(&files, installed)?;
-            let inbox = files.inbox_path(inbox)?;
-            install(&files, Bridge::Sh, &inbox, stamp)
+            let inbox = || files.inbox_path(inbox);
+            connect_to(&files, installed, Bridge::Sh, inbox, stamp)
         }
         #[cfg(not(windows))]
         Place::Wsl { .. } => Err(no_wsl()),
@@ -170,13 +179,18 @@ fn host() -> Result<(HostFiles, Bridge), ConnectError> {
     Ok((HostFiles { home }, bridge))
 }
 
-/// 沒有裝 Claude Code 的地方，寫了設定也不會有數字。有設定檔就一定用過，不必再執行它。
-fn require_claude(files: &dyn Files, installed: impl FnOnce() -> bool) -> Result<(), ConnectError> {
-    if files.read(SETTINGS)?.is_some() || installed() {
-        Ok(())
-    } else {
-        Err(ConnectError::NotInstalled)
+/// 要能真的執行 Claude Code 才連接。只有設定檔不算：它可能裝在別的地方，連接後永遠不會有數字。
+fn connect_to(
+    files: &dyn Files,
+    installed: impl FnOnce() -> bool,
+    bridge: Bridge,
+    inbox: impl FnOnce() -> Result<String, ConnectError>,
+    stamp: &str,
+) -> Result<(), ConnectError> {
+    if !installed() {
+        return Err(ConnectError::NotInstalled);
     }
+    install(files, bridge, &inbox()?, stamp)
 }
 
 fn install(
@@ -552,14 +566,27 @@ mod tests {
 
     #[test]
     fn claude_code_must_be_there() {
-        let empty = Memory::default();
-        assert_eq!(
-            require_claude(&empty, || false),
-            Err(ConnectError::NotInstalled)
-        );
-        assert_eq!(require_claude(&empty, || true), Ok(()));
-        let used = Memory::with_settings("{}");
-        assert_eq!(require_claude(&used, || unreachable!()), Ok(()));
+        // 只有設定檔不算：Claude Code 可能裝在別的地方，連接後永遠不會有數字。
+        let used = Memory::with_settings(MINE);
+        let missing = connect_to(&used, || false, Bridge::Sh, || Ok(INBOX.into()), STAMP);
+        assert_eq!(missing, Err(ConnectError::NotInstalled));
+        assert_eq!(used.settings(), MINE);
+        assert_eq!(used.names(), [SETTINGS]);
+
+        let found = connect_to(&used, || true, Bridge::Sh, || Ok(INBOX.into()), STAMP);
+        assert_eq!(found, Ok(()));
+        assert_ne!(used.settings(), MINE);
+    }
+
+    #[test]
+    fn places_have_names_people_recognise() {
+        let wsl = Place::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        assert_eq!(wsl.name().as_deref(), Some("WSL（Ubuntu）"));
+        // Mac 只有一個位置，不必說明。
+        let host = cfg!(windows).then_some("Windows");
+        assert_eq!(Place::Host.name().as_deref(), host);
     }
 
     #[test]

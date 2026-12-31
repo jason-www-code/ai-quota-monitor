@@ -75,6 +75,8 @@ pub struct Source {
     pub pools: Vec<(Pool, Snapshot)>,
     /// 最近一次讀取失敗的原因。
     pub trouble: Option<String>,
+    /// 工具裝在哪裡。只有一個位置可選時是 `None`。
+    pub place: Option<String>,
 }
 
 const NO_NUMBER: &str = "–";
@@ -239,7 +241,17 @@ fn footer<Tz: TimeZone>(sources: &[Source], clock: &Clock<Tz>) -> String {
             )
         });
         if source.tool == Tool::Claude && last_seen.is_none() {
-            lines.push("在 Claude Code 送出一則訊息就會出現數字".into());
+            lines.push(match &source.place {
+                None => "在 Claude Code 送出一則訊息就會出現數字".into(),
+                // 兩邊都裝了 Claude Code 時，可能連到平常沒在用的那一個。
+                Some(place) => {
+                    let gap = if place.is_ascii() { " " } else { "" };
+                    format!(
+                        "在 {place}{gap}的 Claude Code 送出一則訊息就會出現數字。\n\
+                     如果你用的不是這一個，請在設定取消勾選 Claude，再重新連接。"
+                    )
+                }
+            });
         } else if source.tool == Tool::Claude && outdated {
             lines.push("開啟 Claude Code 並送出訊息，就會更新".into());
         } else {
@@ -457,6 +469,7 @@ mod tests {
             plan: None,
             pools,
             trouble: None,
+            place: None,
         }
     }
 
@@ -791,6 +804,24 @@ mod tests {
         assert_eq!(
             view_at(&sources, NOW).footer,
             "更新時間：Claude Code 14:20、Codex CLI 14:16、Antigravity CLI 14:20"
+        );
+    }
+
+    #[test]
+    fn waiting_says_which_claude_code_it_listens_to() {
+        let mut claude = source(Tool::Claude, vec![(Pool::Claude, Snapshot::default())]);
+        claude.place = Some("Windows".into());
+        assert_eq!(
+            view_at(&[claude], NOW).footer,
+            "在 Windows 的 Claude Code 送出一則訊息就會出現數字。\n\
+             如果你用的不是這一個，請在設定取消勾選 Claude，再重新連接。"
+        );
+        let mut claude = source(Tool::Claude, vec![(Pool::Claude, Snapshot::default())]);
+        claude.place = Some("WSL（Ubuntu）".into());
+        let footer = view_at(&[claude], NOW).footer;
+        assert!(
+            footer.starts_with("在 WSL（Ubuntu）的 Claude Code"),
+            "{footer}"
         );
     }
 

@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "ai-quota-monitor"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "quota-core",
@@ -2539,7 +2539,7 @@ dependencies = [
 
 [[package]]
 name = "quota-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "serde",
@@ -2548,7 +2548,7 @@ dependencies = [
 
 [[package]]
 name = "quota-host"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "quota-core",

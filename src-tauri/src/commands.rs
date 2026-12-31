@@ -56,23 +56,21 @@ pub async fn get_distros() -> Vec<String> {
 pub async fn connect(app: AppHandle, tool: Tool, place: Place) -> Result<(), String> {
     let inbox = app.state::<Store>().inbox();
     let target = place.clone();
-    let account = blocking(move || match tool {
-        Tool::Claude => connect::connect(&target, &inbox, &stamp())
-            .map(|()| None)
-            .map_err(|e| (e == ConnectError::NotInstalled, e.to_string())),
-        _ => query::read(tool, &target)
-            .map(Some)
-            .map_err(|e| (e == ReadError::NotInstalled, e.message(tool))),
+    let account = blocking(move || {
+        let result = match tool {
+            Tool::Claude => connect::connect(&target, &inbox, &stamp())
+                .map(|()| None)
+                .map_err(|e| (e == ConnectError::NotInstalled, e.to_string())),
+            _ => query::read(tool, &target)
+                .map(Some)
+                .map_err(|e| (e == ReadError::NotInstalled, e.message(tool))),
+        };
+        result.map_err(|(missing, text)| match missing {
+            true => query::elsewhere(tool, &target).unwrap_or_else(|| text + restart_hint(&target)),
+            false => text,
+        })
     })
-    .await
-    .map_err(|(missing, text)| {
-        // 執行中的 Windows 程式看不到剛改過的 PATH。WSL 與 Mac 每次都經過新的登入 shell，不受影響。
-        if missing && cfg!(windows) && place == Place::Host {
-            text + "如果剛安裝好，請先結束本程式再重新打開。"
-        } else {
-            text
-        }
-    })?;
+    .await?;
     let store = app.state::<Store>();
     store.link(tool, place, account, worker::now());
     if store.first_connection() {
@@ -80,6 +78,15 @@ pub async fn connect(app: AppHandle, tool: Tool, place: Place) -> Result<(), Str
         let _ = app.autolaunch().enable();
     }
     Ok(())
+}
+
+/// 執行中的 Windows 程式看不到剛改過的 PATH。WSL 與 Mac 每次都經過新的登入 shell，不受影響。
+fn restart_hint(place: &Place) -> &'static str {
+    if cfg!(windows) && *place == Place::Host {
+        "如果剛安裝好，請先結束本程式再重新打開。"
+    } else {
+        ""
+    }
 }
 
 /// `force` 表示不管 Claude Code 的設定，只從本程式移除。它所在的 WSL 已經刪掉時，只能這樣做。

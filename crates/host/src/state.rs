@@ -81,6 +81,7 @@ impl AppState {
                     .map(|(pool, p)| (*pool, p.snapshot.clone()))
                     .collect(),
                 trouble: link.trouble.clone(),
+                place: link.place.name(),
             })
             .collect();
         panel(&sources, now, tz)
